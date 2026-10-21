@@ -5,7 +5,7 @@
   var L = window.PPLogic, S = window.PPStore, C = window.PPCharts, AIP = window.AIPanel;
   var db = S.loadDb();
   var pref = S.loadUi();
-  var ui = { pending: [], errors: [], progress: '', item: '', process: '', ordFilter: 'open', ordCust: '', entryDate: '', entryErr: {}, answer: '' };
+  var ui = { pending: [], errors: [], progress: '', item: '', process: '', ordFilter: 'open', ordCust: '', entryDate: '', entryErr: {}, answer: '', entryMode: 'result', checkVals: null, checkErr: {} };
   var main = document.getElementById('main');
   var res = null;
 
@@ -84,7 +84,7 @@
     var p = v == null ? 0 : Math.max(0, Math.min(1, v));
     return h('span', { class: 'pbar', title: L.fmtPct(v) }, h('span', { class: 'pbar-track' }, h('span', { class: 'pbar-fill' + (p >= 1 ? ' full' : ''), style: 'width:' + Math.round(p * 100) + '%' })), h('span', { class: 'pbar-t' }, L.fmtPct(v)));
   }
-  function hasData() { return db.results.length || db.orders.length || (db.stock.rows || []).length; }
+  function hasData() { return db.results.length || db.orders.length || (db.stock.rows || []).length || (db.checks || []).length; }
   function analyze() { res = L.analyze(db); return res; }
   function emptyNotice() {
     return h('section', { class: 'card empty' },
@@ -157,6 +157,7 @@
 
   /* ── 1. 실적 입력 (휴대폰) ──────────────────── */
   function pageEntry() {
+    if (ui.entryMode === 'check') return pageCheckEntry();
     var st = db.settings;
     var date = ui.entryDate || L.todayIso();
     var dateIn = h('input', { type: 'date', value: date, required: true });
@@ -212,6 +213,7 @@
     var sums = {};
     dayRows.forEach(function (r) { sums[r.process] = (sums[r.process] || 0) + r.qty; });
     return [pageHead('① 현장 입력', '실적 입력', '현장에서 휴대폰으로 바로 적습니다. 저장한 실적은 재고·진도율·공정 분석에 바로 들어갑니다.'),
+      h('div', { class: 'card' }, modeTabs('result'), h('p', { class: 'note' }, '「재고 체크」는 지금 쓰는 수기 양식(모델 × 출하·완성·공정별 수량) 그대로 적는 화면입니다. 공정 실적을 따로 적지 않아도 두 체크의 차이로 공정별 실적을 만듭니다.')),
       form,
       dayRows.length ? h('p', { class: 'note' }, '공정별 합계: ' + Object.keys(sums).map(function (p) { return p + ' ' + n0(sums[p]); }).join(' · ')) : null,
       list,
@@ -220,6 +222,105 @@
         h('div', { class: 'btn-row' }, h('a', { class: 'btn', href: '#/import' }, '데이터 가져오기로'), h('button', { type: 'button', class: 'btn', onclick: exportResults }, '실적 표준 형식 엑셀 받기')),
         h('p', { class: 'note' }, '2단계에서는 이 표준 형식 그대로 팀 공유 DB 에 저장해, 같은 공장의 다른 팀(공정별 실적·달성률이 필요한 팀)도 같은 실적을 함께 쓰도록 할 계획입니다.'))];
   }
+
+  /* ── 1-2. 재고 체크 입력 (현장 수기 양식 그대로) ──────
+     양식: 체크시간 · (금일 출하분 제외) · 모델마다 출하(누계) | 완성 | 뒤 공정 → 앞 공정 재공 | 맨 앞 공정(투입 누계 — 자동) · 합계 줄 */
+  function modeTabs(cur) {
+    return h('div', { class: 'seg', role: 'tablist', 'aria-label': '입력 종류' }, [['result', '공정 실적'], ['check', '재고 체크(모델 × 공정)']].map(function (x) {
+      var r = h('input', { type: 'radio', name: 'emode', value: x[0] }); if (x[0] === cur) r.checked = true;
+      r.addEventListener('change', function () { ui.entryMode = x[0]; render(); });
+      return h('label', { class: 'pill' }, r, h('span', null, x[1]));
+    }));
+  }
+  function checkModels() {
+    var last = (db.checks || [])[db.checks.length - 1];
+    var ms = last ? last.rows.map(function (r) { return r.item; }) : (db.stock.rows || []).map(function (r) { return r.item; });
+    (ui.extraModels || []).forEach(function (m) { if (ms.indexOf(m) < 0) ms.push(m); });
+    return ms;
+  }
+  function pageCheckEntry() {
+    var flow = db.settings.processes.map(function (p) { return p.name; });
+    var cols = ['ship', 'stock'].concat(flow.slice(1).reverse()); // 양식 순서: 출하 · 완성 · 뒤 공정부터 (맨 앞 공정은 누계 자동)
+    var label = function (k) { return k === 'ship' ? '출하(누계)' : k === 'stock' ? '완성' : k; };
+    var date = ui.checkDate || db.settings.baseDate || L.todayIso();
+    var dateIn = h('input', { type: 'date', value: date });
+    dateIn.addEventListener('change', function () { ui.checkDate = dateIn.value; ui.checkVals = null; render(); });
+    var timeIn = h('input', { type: 'time', value: ui.checkTime || '07:30' });
+    timeIn.addEventListener('change', function () { ui.checkTime = timeIn.value; });
+    var models = checkModels();
+    var same = (db.checks || []).filter(function (s) { return s.date === date; })[0];
+    var prev = (db.checks || []).filter(function (s) { return s.date < date; }).slice(-1)[0];
+    if (!ui.checkVals) {
+      ui.checkVals = {};
+      var src = same || null;
+      models.forEach(function (m) {
+        var r = src && src.rows.filter(function (x) { return x.item === m; })[0], o = {};
+        cols.forEach(function (k) { o[k] = r ? (k === 'ship' || k === 'stock' ? r[k] : r.wip[k]) : ''; if (o[k] === 0 && !(k === 'ship')) o[k] = ''; });
+        ui.checkVals[m] = o;
+      });
+    }
+    var V = ui.checkVals, E = ui.checkErr || {};
+    var started = function (m) { var t = 0; cols.forEach(function (k) { t += L.parseNum(V[m][k]) || 0; }); return t; };
+    var sumCell = {}, startCell = {};
+    function totals() {
+      cols.forEach(function (k) { if (k === 'ship') return; var t = 0; models.forEach(function (m) { t += L.parseNum(V[m][k]) || 0; }); if (sumCell[k]) sumCell[k].textContent = L.fmtN(t); });
+      models.forEach(function (m) { if (startCell[m]) startCell[m].textContent = L.fmtN(started(m)); });
+    }
+    var cards = models.map(function (m) {
+      startCell[m] = h('b', null, L.fmtN(started(m)));
+      var pr = prev && prev.rows.filter(function (x) { return x.item === m; })[0];
+      return h('div', { class: 'card check-card' },
+        h('div', { class: 'an-top' }, h('b', null, m), h('span', { class: 'note' }, flow[0] + '(투입 누계, 자동) '), startCell[m],
+          pr ? h('span', { class: 'note' }, ' · 직전 ' + L.shortDate(prev.date) + ' ' + L.fmtN(pr.started)) : null),
+        h('div', { class: 'check-grid' }, cols.map(function (k) {
+          var inp = h('input', { inputmode: 'numeric', value: V[m][k] == null ? '' : V[m][k], placeholder: k === 'ship' && pr ? String(pr.ship) : '0', 'aria-label': m + ' ' + label(k) });
+          inp.addEventListener('input', function () { V[m][k] = inp.value; totals(); });
+          return fld(label(k), inp, null, E[m + '|' + k]);
+        })));
+    });
+    var sumRow = h('div', { class: 'card check-card' }, h('div', { class: 'an-top' }, h('b', null, '합계')),
+      h('div', { class: 'check-grid' }, cols.filter(function (k) { return k !== 'ship'; }).map(function (k) { sumCell[k] = h('b', null, '0'); return h('div', { class: 'field' }, h('span', null, label(k)), sumCell[k]); })));
+    totals();
+    var newIn = h('input', { placeholder: '모델 추가(예: SMP-M40)', autocapitalize: 'characters' });
+    function save1() {
+      var v = L.buildCheck({ date: dateIn.value, time: timeIn.value, vals: V }, flow);
+      if (!v.ok) { ui.checkErr = v.errors; render(); toast(v.errors.date || v.errors.rows || '숫자가 아닌 칸이 있습니다.', true); return; }
+      ui.checkErr = {};
+      if (same && !confirm(v.snap.date + ' 체크가 이미 있습니다. 새 값으로 바꿀까요?')) return;
+      db.checks = L.mergeChecks(db.checks || [], [v.snap]).list;
+      db.stock = L.stockFromCheck(db.checks[db.checks.length - 1], '재고 체크 입력');
+      refreshDerived();
+      db.files.push({ name: '재고 체크 입력 ' + v.snap.date, kind: 'check', rows: v.snap.rows.length, at: new Date().toISOString().slice(0, 16).replace('T', ' ') });
+      save(); ui.checkVals = null; render();
+      toast('저장했습니다 — ' + v.snap.date + ' 재고 체크 ' + v.snap.rows.length + '개 모델. 재고·공정 재공·공정 실적(직전 체크와의 차이)에 바로 들어갑니다.');
+    }
+    function exportCheck() {
+      var snap = same || (db.checks || [])[db.checks.length - 1] || { date: date, minutes: null, rows: [], flow: flow };
+      var wb = XLSX.utils.book_new();
+      XLSX.utils.book_append_sheet(wb, XLSX.utils.aoa_to_sheet(L.checkSheetAoa(snap, flow, models)), (snap.date || '일일양식').replace(/-/g, '.'));
+      download('재고체크_' + (snap.date || L.todayIso()) + '.xlsx', new Blob([XLSX.write(wb, { bookType: 'xlsx', type: 'array' })], { type: 'application/octet-stream' }));
+    }
+    return [pageHead('① 현장 입력', '재고 체크 입력', '지금 쓰는 수기 양식 그대로 — 모델마다 출하(누계)·완성·공정별로 있는 수량을 적습니다. 금일 출하분은 빼고 적어 주세요.'),
+      h('div', { class: 'card' }, modeTabs('check')),
+      h('section', { class: 'card' },
+        h('div', { class: 'form-grid' }, fld('체크 날짜', dateIn, same ? '이 날 체크가 이미 있어 그 값을 불러왔습니다.' : null, E.date), fld('체크 시각', timeIn, '보통 아침 근무 시작 전')),
+        h('div', { class: 'btn-row' },
+          prev ? h('button', { type: 'button', class: 'btn btn-sm', onclick: function () {
+            models.forEach(function (m) { var r = prev.rows.filter(function (x) { return x.item === m; })[0]; if (!r) return; cols.forEach(function (k) { V[m][k] = k === 'ship' || k === 'stock' ? r[k] : (r.wip[k] || ''); }); });
+            render();
+          } }, '직전 체크(' + L.shortDate(prev.date) + ') 값으로 채우기') : null,
+          h('button', { type: 'button', class: 'btn btn-sm', onclick: function () { ui.checkVals = null; render(); } }, '비우기')),
+        E.rows ? h('p', { class: 'err' }, E.rows) : null),
+      models.length ? h('div', { class: 'check-cards' }, cards.concat([sumRow])) : h('p', { class: 'note' }, '모델이 아직 없습니다. 재고현황 엑셀을 가져오거나 아래에서 모델을 추가해 주세요.'),
+      h('section', { class: 'card' },
+        h('div', { class: 'btn-row' }, newIn, h('button', { type: 'button', class: 'btn btn-sm', onclick: function () {
+          var m = L.normItem(newIn.value); if (!m) return; ui.extraModels = (ui.extraModels || []).concat([m]); if (ui.checkVals) ui.checkVals[m] = {}; cols.forEach(function (k) { ui.checkVals[m][k] = ''; }); render();
+        } }, '모델 추가')),
+        h('button', { type: 'button', class: 'btn btn-primary btn-big btn-block', style: 'margin-top:12px', onclick: save1 }, '재고 체크 저장'),
+        h('div', { class: 'btn-row', style: 'margin-top:8px' }, h('button', { type: 'button', class: 'btn', onclick: exportCheck }, '이 양식 엑셀로 받기')),
+        h('p', { class: 'note' }, '엑셀로 받은 시트는 지금 쓰는 일일 양식과 같은 모양이라, 「데이터 가져오기」로 다시 넣을 수 있습니다. ' + flow[0] + ' 칸은 나머지 칸의 합(투입 누계)으로 자동 계산합니다.'))];
+  }
+
   /* 한 날 실적이 많으면 접어 둡니다(휴대폰에서 입력 칸이 위로 밀리지 않게) */
   function wrapLong(n, el) { return n > 8 ? h('details', null, h('summary', null, n + '건 모두 보기'), el) : el; }
   function itemsKnown() {
@@ -245,11 +346,24 @@
   }
   function prepare(name, wb) {
     var sheets = wb.SheetNames.map(function (n) { return { name: n, aoa: XLSX.utils.sheet_to_json(wb.Sheets[n], { header: 1, raw: true, defval: null }) }; });
+    // 현장 재고 체크 양식(모델 × 공정 재공, 날짜마다 시트)이면 모든 시트를 한꺼번에 읽습니다
+    if (sheets.some(function (s) { return L.isCheckSheet(s.aoa); })) return prepareCheck(name, sheets);
     var pick = sheets.filter(function (s) { var hr = L.findHeaderRow(s.aoa); return L.detectDataset(s.aoa[hr] || [], name); })[0] || sheets[0];
     var it = { fileName: name, sheets: sheets, sheet: pick ? pick.name : '' };
     setSheet(it);
     return it;
   }
+  function prepareCheck(name, sheets) {
+    var book = L.parseCheckBook(sheets);
+    var der = L.resultsFromChecks(book.snaps);
+    var last = book.snaps[book.snaps.length - 1];
+    var it = { fileName: name, kind: 'check', sheets: sheets, book: book, derived: der, aoa: [], headerRow: 0, map: {} };
+    it.result = { rows: book.snaps, errors: [] };
+    it.ready = book.snaps.length > 0;
+    it.flowMismatch = last ? last.flow.join('>') !== db.settings.processes.map(function (p) { return p.name; }).join('>') : false;
+    return it;
+  }
+  function dataRows(it) { return it.aoa.slice(it.headerRow + 1, it.headerRow + 51); }
   function setSheet(it) {
     var sh = it.sheets.filter(function (s) { return s.name === it.sheet; })[0];
     it.aoa = sh ? sh.aoa : [];
@@ -260,13 +374,14 @@
     var headers = it.aoa[it.headerRow] || [];
     var saved = db.mappings[L.headerSignature(headers)];
     it.kind = saved ? saved.kind : L.detectDataset(headers, it.fileName);
-    it.map = saved && saved.kind === it.kind ? JSON.parse(JSON.stringify(saved.map)) : it.kind ? L.guessMapping(headers, it.kind) : {};
+    it.map = saved && saved.kind === it.kind ? JSON.parse(JSON.stringify(saved.map)) : it.kind ? L.guessMapping(headers, it.kind, dataRows(it)) : {};
     it.fromSaved = !!saved;
     if (it.customer === undefined) it.customer = L.customerFromFileName(it.fileName);
     if (it.stockDate === undefined) it.stockDate = L.guessDateFromText(it.aoa, it.headerRow, it.fileName);
     reparse(it);
   }
   function reparse(it) {
+    if (it.kind === 'check') return;
     it.result = it.kind ? L.mapRows(it.aoa, it.headerRow, it.map, it.kind, { customer: it.customer, stockDate: it.stockDate }) : { rows: [], errors: [] };
     it.ready = !!it.kind && !it.result.errors.some(function (e) { return e.code === 'unmapped'; }) && it.result.rows.length > 0;
   }
@@ -298,7 +413,18 @@
     items.forEach(function (it) {
       if (!it.ready) return;
       var rows = it.result.rows, m;
-      if (it.kind === 'stock') {
+      if (it.kind === 'check') {
+        if (it.useFlow) {
+          var lastF = rows[rows.length - 1].flow, old = {};
+          db.settings.processes.forEach(function (p) { old[p.name] = p; });
+          db.settings.processes = lastF.map(function (n) { return old[n] || { name: n, headcount: 1, shiftHours: 8, stdRate: null, dailyTarget: null, leadDays: null }; });
+          db.settings = L.mergeSettings(db.settings);
+        }
+        var mc = L.mergeChecks(db.checks || [], rows); db.checks = mc.list;
+        db.stock = L.stockFromCheck(db.checks[db.checks.length - 1], it.fileName);
+        refreshDerived();
+        msg.push(it.fileName + ': 재고 체크 ' + rows.length + '일(새 ' + mc.added + ' · 바뀜 ' + mc.replaced + '), 재고 기준 ' + db.stock.date);
+      } else if (it.kind === 'stock') {
         db.stock = L.buildStock(rows, it.stockDate, it.fileName);
         msg.push('재고현황 ' + db.stock.rows.length + '개 품번(기준일 ' + (db.stock.date || '없음') + ')');
       } else if (it.kind === 'orders') {
@@ -311,7 +437,7 @@
         m = L.mergeResults(db.results, rows); db.results = m.list;
         msg.push(it.fileName + ': 실적 새 ' + m.added + ' · 이미 있음 ' + m.dup);
       }
-      db.mappings[L.headerSignature(it.aoa[it.headerRow] || [])] = { kind: it.kind, map: it.map };
+      if (it.kind !== 'check') db.mappings[L.headerSignature(it.aoa[it.headerRow] || [])] = { kind: it.kind, map: it.map };
       db.files.push({ name: it.fileName, kind: it.kind, rows: rows.length, at: new Date().toISOString().slice(0, 16).replace('T', ' ') });
     });
     ui.pending = ui.pending.filter(function (p) { return items.indexOf(p) < 0; });
@@ -320,15 +446,23 @@
     if (!quiet) { toast(msg.length + '개 파일 반영 — ' + msg.join(' / ')); render(); }
     return msg;
   }
+  /* 재고 체크 차이로 만든 공정 실적을 체크 목록에서 다시 만듭니다(체크를 넣거나 고칠 때마다) */
+  function refreshDerived() {
+    var keep = db.results.filter(function (r) { return r.source !== '재고체크'; });
+    db.results = L.mergeResults(keep, L.resultsFromChecks(db.checks || []).results).list;
+  }
   function loadSample() {
     if (hasData() && !db.sample && !confirm('지금 데이터를 지우고 가상 샘플을 불러올까요? (먼저 설정 화면에서 JSON 백업을 받아 두면 안전합니다)')) return;
     var s = window.PPSample.build();
     db = L.emptyDb(); db.settings = L.mergeSettings(s.settings);
     var items = s.files.map(function (f) {
       // 실제 파일을 읽을 때와 같은 길로 — 엑셀 통합문서로 만들었다가 다시 읽습니다
-      var wb = XLSX.utils.book_new(), hr = L.findHeaderRow(f.aoa);
-      var aoa = f.aoa.map(function (row, i) { return i <= hr ? row : row.map(function (v) { return typeof v === 'string' && /^\d{4}-\d\d-\d\d$/.test(v) ? new Date(v + 'T00:00:00') : v; }); });
-      XLSX.utils.book_append_sheet(wb, XLSX.utils.aoa_to_sheet(aoa, { cellDates: true }), f.sheetName);
+      var wb = XLSX.utils.book_new();
+      (f.sheets || [{ name: f.sheetName, aoa: f.aoa }]).forEach(function (sh) {
+        var hr = f.sheets ? -1 : L.findHeaderRow(sh.aoa);
+        var aoa = sh.aoa.map(function (row, i) { return i <= hr ? row : row.map(function (v) { return typeof v === 'string' && /^\d{4}-\d\d-\d\d$/.test(v) ? new Date(v + 'T00:00:00') : v; }); });
+        XLSX.utils.book_append_sheet(wb, XLSX.utils.aoa_to_sheet(aoa, { cellDates: true }), sh.name);
+      });
       var it = prepare(f.fileName, XLSX.read(XLSX.write(wb, { bookType: 'xlsx', type: 'array' }), { type: 'array', cellDates: true }));
       it.sample = true; return it;
     });
@@ -338,7 +472,7 @@
     db.sample = true;
     ui.item = ''; ui.process = ''; ui.entryDate = s.entries[0].date;
     save();
-    toast('가상 샘플을 불러왔습니다 — 기준일 ' + s.base + '. 심어 둔 두 가지: SMP-F103 다음 주 결품, 용접 공정 병목.');
+    toast('가상 샘플을 불러왔습니다 — 기준일 ' + s.base + '. 심어 둔 두 가지: 로봇 공정 병목, 그 때문에 SMP-K30B 다음 주 결품·뒤 공정 재공 부족.');
     if (location.hash === '#/dash') render(); else location.hash = '#/dash';
   }
   function pageImport() {
@@ -354,15 +488,17 @@
     var out = [pageHead('② 데이터', '데이터 가져오기', '재고현황 · 고객사 발주서 · 납품이력 · 생산실적 엑셀을 넣습니다. 파일마다 열 이름이 달라도 연결해 쓰고, 한 번 맞춘 연결은 다음 달 같은 양식에 그대로 씁니다.'),
       h('section', { class: 'card' }, h('h2', null, '1. 파일 넣기'), drop,
         h('div', { class: 'btn-row' }, h('button', { type: 'button', class: 'btn', onclick: loadSample }, '가상 샘플로 시작')),
-        h('details', null, h('summary', null, '가상 샘플 파일 6개 내려받기(양식 확인용)'),
+        h('details', null, h('summary', null, '가상 샘플 파일 ' + sampleNames.length + '개 내려받기(실제 양식과 같은 모양, 값은 가짜)'),
           h('ul', { class: 'note' }, sampleNames.map(function (n) { return h('li', null, h('a', { href: 'samples/' + encodeURIComponent(n), download: '' }, n)); }))),
         h('ul', { class: 'note' },
+          h('li', null, '재고현황: 현장 「재고 체크」 통합문서(날짜마다 시트 하나, 모델 × 출하·완성·공정 열)를 그대로 넣으면 모든 날짜 시트를 한꺼번에 읽습니다. 빈 양식·주차 집계 시트는 건너뜁니다.'),
+          h('li', null, '발주서: 고객사 협력사 포털(SRM)에서 내려받은 납입지시 엑셀을 그대로 넣으면 됩니다(한 행 = 1대, 「납기요청일시」를 납기로, 「납입지시수량」을 수량으로, 「납품수량」을 이미 나간 수량으로). 늘 비어 있는 열은 연결하지 않습니다.'),
           h('li', null, '발주서: 고객사 열이 없는 양식은 파일 이름 앞부분(예: 「고객사A_발주서.xlsx」 → 고객사A)을 고객사로 씁니다. 아래에서 고칠 수 있습니다.'),
           h('li', null, '같은 발주(고객사·발주번호·품번·납기)를 다시 넣으면 새 파일 값으로 바뀝니다(발주 변경 반영). 같은 납품·실적은 두 번 세지 않습니다.'),
           h('li', null, '재고현황은 새 파일이 통째로 바꿉니다. 재고 기준일(조사한 날 아침 기준)부터의 완성 실적과 납품으로 오늘 재고를 계산합니다.'),
           h('li', null, '파일은 서버로 보내지 않고 이 브라우저 안에서만 읽습니다.')),
-        h('div', { class: 'alert info' }, h('b', null, '고객사 포털 자동 다운로드는 2단계입니다. '),
-          '포털마다 로그인 방식(아이디·인증서·OTP)과 내려받기 화면이 달라, 포털별로 자동화가 허용되는지·엑셀 내려받기가 되는지 먼저 확인해야 합니다(기획서 10장 ③). 1단계는 내려받은 엑셀을 여기에 넣는 방식입니다.'),
+        h('div', { class: 'alert info' }, h('b', null, '포털 자동 다운로드는 다음 단계입니다. '),
+          '지금은 고객사 협력사 포털(SRM)에서 엑셀로 내려받아 여기에 넣습니다. 자동으로 받으려면 포털의 로그인 방식(아이디·인증서·OTP)과 자동화 허용 여부를 먼저 확인해야 합니다(기획서 10장).'),
         h('p', { class: 'note', id: 'importProgress', 'aria-live': 'polite' }, ui.progress || ''),
         ui.errors.length ? h('details', { class: 'warn-list', open: true }, h('summary', null, '읽지 못했거나 건너뛴 파일 ' + ui.errors.length + '개'), h('ul', null, ui.errors.map(function (e) { return h('li', null, e); }))) : null)];
     if (ui.pending.length) {
@@ -370,7 +506,7 @@
       var box = h('section', { class: 'card' }, h('h2', null, '2. 자료 종류·열 연결 확인 후 반영 (' + ui.pending.length + '개 파일)'),
         table(['파일', '자료 종류', '읽은 행', '알림', '상태'], ui.pending.map(function (it) {
           var errs = it.result.errors.filter(function (e) { return e.code !== 'unmapped'; }).length;
-          return { cls: it.ready ? null : 'excluded', cells: [it.fileName, it.kind ? L.DATASETS[it.kind].label : '모름', it.result.rows.length, errs, it.ready ? (it.fromSaved ? '반영 준비됨(저장된 연결)' : '반영 준비됨') : '확인 필요'] };
+          return { cls: it.ready ? null : 'excluded', cells: [it.fileName, it.kind === 'check' ? '재고 체크(일일 시트)' : it.kind ? L.DATASETS[it.kind].label : '모름', it.kind === 'check' ? it.result.rows.length + '일' : it.result.rows.length, errs, it.ready ? (it.fromSaved ? '반영 준비됨(저장된 연결)' : '반영 준비됨') : '확인 필요'] };
         }), { num: [0, 0, 1, 1, 0] }));
       ui.pending.forEach(function (it) { box.appendChild(pendingCard(it)); });
       box.appendChild(h('div', { class: 'btn-row' },
@@ -378,19 +514,19 @@
         h('button', { type: 'button', class: 'btn', onclick: function () { ui.pending = []; render(); } }, '취소')));
       out.push(box);
     }
-    var counts = [['재고현황', (db.stock.rows || []).length + '개 품번', db.stock.date ? '기준일 ' + db.stock.date : '기준일 없음', 'stock'],
+    var counts = [['재고현황', (db.stock.rows || []).length + '개 ' + (db.stock.source === 'check' ? '모델' : '품번'), (db.stock.date ? '기준일 ' + db.stock.date : '기준일 없음') + ((db.checks || []).length ? ' · 재고 체크 ' + db.checks.length + '일' : ''), 'stock'],
       ['발주서', db.orders.length + '건', uniqCount(db.orders, 'customer') + '개 고객사', 'orders'],
       ['납품이력', db.deliveries.length + '건', rangeText(db.deliveries, 'date'), 'deliveries'],
       ['생산실적', db.results.length + '행', rangeText(db.results, 'date') + ' · 입력 ' + db.results.filter(function (r) { return r.source === '입력'; }).length + '행', 'results']];
     out.push(h('section', { class: 'card' }, h('h2', null, '쌓인 데이터'),
       h('div', { class: 'tiles' }, counts.map(function (c) { return tile(c[0], c[1], c[2]); })),
       db.files.length ? h('details', null, h('summary', null, '가져온 파일 ' + db.files.length + '개 보기'),
-        table(['파일', '자료 종류', '행', '가져온 때'], db.files.slice().reverse().map(function (f) { return [f.name, L.DATASETS[f.kind] ? L.DATASETS[f.kind].label : f.kind, f.rows, f.at]; }), { num: [0, 0, 1, 0] })) : null,
+        table(['파일', '자료 종류', '행', '가져온 때'], db.files.slice().reverse().map(function (f) { return [f.name, f.kind === 'check' ? '재고 체크' : L.DATASETS[f.kind] ? L.DATASETS[f.kind].label : f.kind, f.rows, f.at]; }), { num: [0, 0, 1, 0] })) : null,
       h('div', { class: 'btn-row', style: 'margin-top:12px' },
         counts.map(function (c) {
           return h('button', { type: 'button', class: 'btn btn-sm', onclick: function () {
             if (!confirm(c[0] + ' 자료만 지울까요?')) return;
-            if (c[3] === 'stock') db.stock = { date: '', file: '', rows: [] }; else db[c[3]] = [];
+            if (c[3] === 'stock') { db.stock = { date: '', file: '', rows: [] }; db.checks = []; refreshDerived(); } else db[c[3]] = [];
             save(); render();
           } }, c[0] + ' 지우기');
         }),
@@ -402,13 +538,35 @@
   }
   function uniqCount(a, k) { var s = {}; a.forEach(function (x) { if (x[k]) s[x[k]] = 1; }); return Object.keys(s).length; }
   function rangeText(a, k) { if (!a.length) return '없음'; var ds = a.map(function (x) { return x[k]; }).sort(); return ds[0] + ' ~ ' + ds[ds.length - 1]; }
+  function checkCard(it) {
+    var b = it.book, snaps = b.snaps, last = snaps[snaps.length - 1];
+    var body = h('div', null,
+      h('p', null, '현장 재고 체크 양식으로 읽었습니다 — 날짜별 시트 ' + snaps.length + '개(' + (snaps.length ? snaps[0].date + ' ~ ' + last.date : '없음') + '), 모델 ' + (last ? last.rows.length : 0) + '개.'),
+      last ? h('p', { class: 'note' }, '공정 열(흐름 순서): ' + last.flow.join(' → ') + ' → 완성 → 출하' + (last.cumFirst ? ' · 맨 앞 「' + last.flow[0] + '」 열은 투입 누계로 봅니다.' : '')) : null,
+      last ? table(['모델', '출하 누계', '완성(재고)'].concat(last.flow.slice().reverse()), last.rows.map(function (r) {
+        return [r.item, n0(r.ship), n0(r.stock)].concat(last.flow.slice().reverse().map(function (p) { return p === last.flow[0] && last.cumFirst ? n0(r.started) + ' (누계)' : n0(r.wip[p]); }));
+      }), { num: [0, 1, 1].concat(last.flow.map(function () { return 1; })) }) : null,
+      h('ul', { class: 'note' },
+        h('li', null, '가장 최근 체크(' + (last ? last.date : '-') + ')의 완성 열이 재고, 공정 열이 공정별 재공이 됩니다.'),
+        h('li', null, '두 체크 사이 「공정을 끝낸 누계」(출하 + 완성 + 뒤 공정 재공) 차이를 그 공정 실적으로 만듭니다 — ' + n0(it.derived.results.length) + '행. 같은 날 직접 넣은 실적이 있으면 그쪽을 씁니다.'),
+        it.derived.drops.length ? h('li', null, '누계가 줄어든 곳 ' + it.derived.drops.length + '건(정정·열 밀림 의심 — 0 으로 둠): ' + it.derived.drops.slice(0, 5).map(function (d) { return d.from + '→' + d.to + ' ' + d.item + ' ' + d.what + ' ' + d.diff; }).join(', ') + (it.derived.drops.length > 5 ? ' …' : '')) : null));
+    if (b.skipped.length) body.appendChild(h('details', { class: 'warn-list' }, h('summary', null, '건너뛴 시트 ' + b.skipped.length + '개'), h('ul', null, b.skipped.map(function (s) { return h('li', null, s.sheet + ' — ' + s.why); }))));
+    if (it.flowMismatch) {
+      var cb = h('input', { type: 'checkbox' }); cb.checked = !!it.useFlow;
+      cb.addEventListener('change', function () { it.useFlow = cb.checked; });
+      body.appendChild(h('div', { class: 'alert info' }, h('label', { class: 'opt' }, cb, h('span', null, h('span', { class: 't' }, '설정의 공정을 이 양식 순서(' + last.flow.join(' → ') + ')로 맞추기'),
+        h('span', { class: 's' }, '지금 설정: ' + db.settings.processes.map(function (p) { return p.name; }).join(' → ') + '. 이름이 같은 공정의 인원·근무시간은 그대로 둡니다.')))));
+    }
+    return h('details', { class: 'block', open: true }, h('summary', null, it.fileName + ' — 재고 체크(일일 시트) · ' + snaps.length + '일'), body);
+  }
   function pendingCard(it) {
+    if (it.kind === 'check') return checkCard(it);
     var kindSel = h('select', { 'aria-label': '자료 종류' }, h('option', { value: '' }, '(고르기)'), L.DATASET_KEYS.map(function (k) { var o = h('option', { value: k }, L.DATASETS[k].label); if (k === it.kind) o.selected = true; return o; }));
-    kindSel.addEventListener('change', function () { it.kind = kindSel.value; it.map = it.kind ? L.guessMapping(it.aoa[it.headerRow] || [], it.kind) : {}; reparse(it); render(); });
+    kindSel.addEventListener('change', function () { it.kind = kindSel.value; it.map = it.kind ? L.guessMapping(it.aoa[it.headerRow] || [], it.kind, dataRows(it)) : {}; reparse(it); render(); });
     var sheetSel = h('select', { 'aria-label': '시트' }, it.sheets.map(function (s) { var o = h('option', { value: s.name }, s.name); if (s.name === it.sheet) o.selected = true; return o; }));
     sheetSel.addEventListener('change', function () { it.sheet = sheetSel.value; setSheet(it); render(); });
     var hrIn = h('input', { type: 'number', min: 1, value: it.headerRow + 1, style: 'max-width:90px' });
-    hrIn.addEventListener('change', function () { var v = Math.max(1, parseInt(hrIn.value, 10) || 1) - 1; it.headerRow = v; it.map = it.kind ? L.guessMapping(it.aoa[v] || [], it.kind) : {}; reparse(it); render(); });
+    hrIn.addEventListener('change', function () { var v = Math.max(1, parseInt(hrIn.value, 10) || 1) - 1; it.headerRow = v; it.map = it.kind ? L.guessMapping(it.aoa[v] || [], it.kind, dataRows(it)) : {}; reparse(it); render(); });
     var headers = it.aoa[it.headerRow] || [];
     var body = h('div', null, h('div', { class: 'form-grid' }, fld('자료 종류', kindSel, it.kind ? L.DATASETS[it.kind].hint : '머리행으로 알아내지 못했습니다. 골라 주세요.'), fld('시트', sheetSel), fld('머리행(엑셀 행 번호)', hrIn)));
     if (it.kind === 'orders' || it.kind === 'deliveries') {
@@ -458,10 +616,10 @@
       h('section', { class: 'card' },
         h('div', { class: 'mask-box' }, h('label', { class: 'opt' }, rr, h('span', null, h('span', { class: 't' }, '예상 생산 반영 — 최근 ' + st.runRateDays + '근무일 평균 완성 실적을 앞으로 근무일마다 더함'),
           h('span', { class: 's' }, '끄면 「지금부터 하나도 더 만들지 않으면」 기준입니다. 생산계획이 따로 있으면 2단계에서 그 계획으로 바꿉니다(가정).')))),
-        table(['품번', '품명', '상태', '기초재고', '완성 실적', '납품', '현재고', '안전재고', '평균 완성/일', st.horizonDays + '일 미출하', '최저 예상재고', '부족수량', '첫 부족일', '결품 예상일', '확인 필요'],
+        table(['품번', '품명', '상태', '기초재고', '완성 실적', '납품', '현재고', '안전재고', '안전재고 출처', '평균 완성/일', st.horizonDays + '일 미출하', '최저 예상재고', '부족수량', '첫 부족일', '결품 예상일', '확인 필요'],
           r.items.map(function (x) {
-            return { cls: x.status === '정상' ? null : 'differs', cells: [h('a', { href: '#/stock', onclick: function (e) { e.preventDefault(); ui.item = x.item; render(); } }, x.item), x.name, tag(x.status), n0(x.opening), n0(x.prod), n0(x.ship), n0(x.onHand), n0(x.safety), n1(x.runRate), n0(x.remainH), n1(x.minProj), n0(x.shortQty), x.firstBelow ? L.shortDate(x.firstBelow) : '-', x.firstNeg ? L.shortDate(x.firstNeg) : '-', x.flags.join(', ')] };
-          }), { num: [0, 0, 0, 1, 1, 1, 1, 1, 1, 1, 1, 1, 0, 0, 0] }),
+            return { cls: x.status === '정상' ? null : 'differs', cells: [h('a', { href: '#/stock', onclick: function (e) { e.preventDefault(); ui.item = x.item; render(); } }, x.item), x.name, tag(x.status), n0(x.opening), n0(x.prod), n0(x.ship), n0(x.onHand), n0(x.safety), x.safetySrc === '산식' ? '산식(' + L.fmtN(x.avgDaily, 2) + '×' + st.finishLeadDays + ')' : x.safetySrc, n1(x.runRate), n0(x.remainH), n1(x.minProj), n0(x.shortQty), x.firstBelow ? L.shortDate(x.firstBelow) : '-', x.firstNeg ? L.shortDate(x.firstNeg) : '-', x.flags.join(', ')] };
+          }), { num: [0, 0, 0, 1, 1, 1, 1, 1, 0, 1, 1, 1, 1, 0, 0, 0] }),
         h('p', { class: 'note' }, '재고 기준일 ' + (r.snap || '없음') + ' · 기준일 ' + r.base + ' · 평균 완성은 ' + r.runRateFrom + ' 부터 ' + r.runRateDays + '근무일. 납기가 지났는데 남은 발주는 기준일에 뺍니다.'))];
     if (sel) {
       var ev = sel.daily.filter(function (d, i) { return i === 0 || d.out > 0; });
@@ -540,6 +698,16 @@
           table(['공정', '품번', '더 만들 수량', '개/인시', '표준 출처', '필요 인시'], r.load.reduce(function (a, l) {
             return a.concat(l.by.map(function (b) { return [l.process, b.item, n0(b.qty), n1(b.rate), b.src, n1(b.hours)]; }));
           }, []), { num: [0, 0, 1, 1, 0, 1] })))];
+    if ((r.buffers || []).length) {
+      out.push(h('section', { class: 'card' }, h('h2', null, '공정별 안전재고(재공) 판정'),
+        h('p', { class: 'note' }, '안전재고 = 평균 일 출하대수(' + r.demand.month + ' 월 물량 ÷ 근무일 ' + r.demand.workdays + '일) × 공정 리드타임. 지금 재공 = 최근 재고 체크(' + (r.snap || '-') + ')의 그 공정 열 + 체크 뒤 (앞 공정 실적 − 그 공정 실적).'),
+        table(['공정', '모델(품번)', '평균 일 출하', '리드타임(일)', '안전재고', '지금 재공', '차이', '판정'], r.buffers.map(function (b) {
+          return { cls: /^부족/.test(b.level) ? 'differs' : null, cells: [b.process, b.item, L.fmtN(b.avgDaily, 2), b.leadDays, n0(b.safety), b.now == null ? '-' : n0(b.now), b.gap == null ? '-' : n0(b.gap), tag(b.level)] };
+        }), { num: [0, 0, 1, 1, 1, 1, 1, 0] }),
+        h('p', { class: 'note' }, '「모름」은 재고 체크에 그 공정에 머무는 수량 열이 따로 없는 경우입니다(맨 앞 공정 열이 투입 누계일 때).')));
+    } else {
+      out.push(h('section', { class: 'card' }, h('h2', null, '공정별 안전재고(재공) 판정'), h('p', { class: 'note' }, '설정에서 공정별 리드타임(일)을 적으면 「평균 일 출하대수 × 리드타임」으로 공정별 안전재고를 계산해 지금 재공과 비교합니다.')));
+    }
     out.push(h('section', { class: 'card' }, h('h2', null, '공정별 실적 분석'),
       table(['공정', '누적 수량', '투입 인시', '평균 개/인시', '기준 개/인시', '기준 출처', '최근 ' + st.effDays + '근무일 개/인시', '최근 능률'], r.perf.map(function (p) {
         return { cls: p.recentEff != null && p.recentEff * 100 < st.effLowPct ? 'differs' : null, cells: [p.process + (p.known ? '' : ' (설정에 없음)'), n0(p.totalQty), n1(p.totalMh), L.fmtN(p.avgRate, 2), L.fmtN(p.stdRate, 2), p.stdSrc, L.fmtN(p.recentRate, 2), L.fmtPct(p.recentEff)] };
@@ -626,6 +794,7 @@
       }
       return [inp('name'), inp('headcount', { type: 'number', min: 0, inputmode: 'numeric' }), inp('shiftHours', { type: 'number', min: 0, step: 0.5 }), n1(L.dailyHours(p)),
         inp('stdRate', { type: 'number', min: 0, step: 0.1, placeholder: '실적 평균' }), inp('dailyTarget', { type: 'number', min: 0, placeholder: '없음' }),
+        inp('leadDays', { type: 'number', min: 0, step: 0.5, placeholder: '없음' }),
         h('div', { class: 'btn-row nowrap' },
           h('button', { type: 'button', class: 'btn btn-sm', disabled: i === 0, 'aria-label': '위로', onclick: function () { var a = st.processes; a.splice(i - 1, 0, a.splice(i, 1)[0]); save(); render(); } }, '위'),
           h('button', { type: 'button', class: 'btn btn-sm', disabled: i === st.processes.length - 1, 'aria-label': '아래로', onclick: function () { var a = st.processes; a.splice(i + 1, 0, a.splice(i, 1)[0]); save(); render(); } }, '아래'),
@@ -633,11 +802,13 @@
     });
     return [pageHead('설정', '설정', '공정·기준값·AI 연결·백업. 바꾸면 바로 저장되고 모든 화면에 반영됩니다.'),
       h('section', { class: 'card' }, h('h2', null, '공정 (순서대로 — 마지막 공정 실적 = 완성품)'),
-        table(['공정', '인원', '근무시간/일', '가용 인시/일', '표준(개/인시)', '일 목표(개)', ''], procRows, { cls: 'items' }),
+        table(['공정', '인원', '근무시간/일', '가용 인시/일', '표준(개/인시)', '일 목표(개)', '리드타임(일)', ''], procRows, { cls: 'items' }),
         h('div', { class: 'btn-row', style: 'margin-top:8px' }, h('button', { type: 'button', class: 'btn', onclick: function () { st.processes.push({ name: '새 공정' + (st.processes.length + 1), headcount: 1, shiftHours: 8, stdRate: null, dailyTarget: null }); save(); render(); } }, '공정 추가')),
         h('ul', { class: 'note' },
           h('li', null, '근무시간은 정규 근무 기준으로 적어 주세요. 잔업으로 버티는 공정이 「투입 늘리기」로 드러납니다.'),
           h('li', null, '표준을 비우면 최근 실적 평균을 씁니다. 품번마다 공정 경로가 다르면(어떤 품번은 도장을 안 거침 등) 2단계에서 품번별 공정 경로를 받습니다(가정: 모든 품번이 모든 공정을 거침).'))),
+      safetyCard(st),
+      linkCard(st),
       h('section', { class: 'card' }, h('h2', null, '기준값'),
         h('div', { class: 'form-grid' },
           fld('기준일(오늘)', baseIn, '비우면 오늘 날짜. 샘플은 2026-10-20'),
@@ -670,6 +841,52 @@
           h('button', { type: 'button', class: 'btn', onclick: exportExcel, disabled: !hasData() }, '분석 결과 엑셀'),
           h('button', { type: 'button', class: 'btn', onclick: exportResults }, '실적 표준 형식 엑셀')),
         h('p', { class: 'note' }, '자료는 이 브라우저에만 있습니다. 다른 PC 에서 쓰거나 브라우저 기록을 지우기 전에 JSON 백업을 받아 두세요.'))];
+  }
+
+  /* 안전재고 산식 — 평균 일 출하대수(월 물량 ÷ 근무일수) × 리드타임 */
+  function safetyCard(st) {
+    function setNum(key, v) { st[key] = v === '' ? null : v; db.settings = L.mergeSettings(st); save(); render(); }
+    var wdIn = h('input', { type: 'number', min: 1, max: 31, value: st.monthWorkdays == null ? '' : st.monthWorkdays, placeholder: '달력으로 셈' });
+    wdIn.addEventListener('change', function () { setNum('monthWorkdays', wdIn.value); });
+    var flIn = h('input', { type: 'number', min: 0, step: 0.5, value: st.finishLeadDays == null ? '' : st.finishLeadDays, placeholder: '없음' });
+    flIn.addEventListener('change', function () { setNum('finishLeadDays', flIn.value); });
+    var mIn = h('input', { type: 'month', value: st.safetyMonth || '' });
+    mIn.addEventListener('change', function () { st.safetyMonth = mIn.value; db.settings = L.mergeSettings(st); save(); render(); });
+    var mq = h('textarea', { rows: 3, placeholder: '한 줄에 「모델(품번), 월 물량」 (예: SMP-M30, 88). 비우면 발주서 합계' });
+    mq.value = Object.keys(st.monthQty || {}).map(function (k) { return k + ', ' + st.monthQty[k]; }).join('\n');
+    mq.addEventListener('change', function () {
+      var o = {}; mq.value.split(/\n/).forEach(function (line) { var p = line.split(/[,\t]/); if (p.length >= 2 && p[0].trim()) o[p[0].trim()] = p[1].trim(); });
+      st.monthQty = o; db.settings = L.mergeSettings(st); save(); render();
+    });
+    var r = hasData() ? analyze() : null, d = r && r.demand;
+    return h('section', { class: 'card' }, h('h2', null, '안전재고 산식'),
+      h('p', null, '평균 일 출하대수 = 고객사 월 물량 ÷ 근무일수 · 공정별 안전재고 = 평균 일 출하대수 × 그 공정 리드타임(일, 위 공정 표). 완성재고 안전재고 = 평균 일 출하대수 × 완성재고 리드타임.'),
+      h('div', { class: 'form-grid' },
+        fld('월 물량을 볼 달', mIn, '비우면 기준일이 든 달'),
+        fld('근무일수(그 달)', wdIn, d ? '달력 기준 ' + d.calWorkdays + '일(근무 요일·휴일)' : '비우면 근무 요일·휴일로 셈'),
+        fld('완성재고 리드타임(일)', flIn, '재고현황에 안전재고 열이 있으면 그 값이 먼저입니다'),
+        h('div', { class: 'span-all' }, fld('월 물량 직접 입력(선택)', mq, '고객사가 따로 주는 월 계획 물량이 있으면 여기에 — 발주서 합계보다 먼저 씁니다'))),
+      d ? table(['모델(품번)', '월 물량', '출처', '평균 일 출하'], Object.keys(d.qty).sort().map(function (k) { return [k, n0(d.qty[k]), d.src[k], L.fmtN(d.avg[k], 2)]; }), { num: [0, 1, 0, 1], empty: d.month + ' 납기 발주가 없습니다.' }) : null,
+      d && d.cover ? h('p', { class: 'note' }, d.month + ' 발주 납기 범위 ' + d.cover.from + ' ~ ' + d.cover.to + (d.partial ? ' — 한 달 전체가 아니라 월 물량이 적게 잡혔을 수 있습니다.' : '') + ' · 근무일 ' + d.workdays + '일') : null);
+  }
+  /* 발주 품번(고객사 자재코드) → 재고 체크 모델 */
+  function linkCard(st) {
+    var ta = h('textarea', { rows: 5, class: 'mono', placeholder: '한 줄에 「발주 품번, 재고 모델, 1대당 개수」 (예: SMP-P241, SMP-K30B, 1)' });
+    ta.value = (st.itemLinks || []).map(function (l) { return l.part + ', ' + l.model + ', ' + l.perUnit; }).join('\n');
+    ta.addEventListener('change', function () {
+      st.itemLinks = ta.value.split(/\n/).map(function (line) { var p = line.split(/[,\t]/).map(function (x) { return x.trim(); }); return { part: p[0], model: p[1], perUnit: p[2] }; }).filter(function (l) { return l.part && l.model; });
+      db.settings = L.mergeSettings(st); save(); render();
+    });
+    var mode = h('select', { 'aria-label': '여러 품번 묶는 방법' }, [['set', '세트 — 가장 많이 필요한 품번 기준(좌·우 한 쌍이 1대일 때)'], ['sum', '합계 — 그냥 더함(서로 다른 제품일 때)']].map(function (x) { var o = h('option', { value: x[0] }, x[1]); if (x[0] === st.linkMode) o.selected = true; return o; }));
+    mode.addEventListener('change', function () { st.linkMode = mode.value; db.settings = L.mergeSettings(st); save(); render(); });
+    var parts = uniqList(db.orders.map(function (o) { return o.item; }));
+    var linked = {}; (st.itemLinks || []).forEach(function (l) { linked[l.part] = l.model; });
+    var loose = parts.filter(function (p) { return !linked[p]; });
+    return h('section', { class: 'card' }, h('h2', null, '발주 품번 → 재고 모델 연결'),
+      h('p', null, '포털 발주서는 고객사 자재코드(품번), 현장 재고 체크는 모델 단위입니다. 여기서 이어 주면 발주를 모델 대수로 바꿔 재고 과부족·진도율·안전재고를 계산합니다.'),
+      fld('연결표', ta), fld('한 모델에 품번이 여럿일 때', mode),
+      loose.length ? h('p', { class: 'note' }, '아직 연결 안 된 발주 품번 ' + loose.length + '개: ' + loose.join(', ')) : parts.length ? h('p', { class: 'note' }, '발주 품번 ' + parts.length + '개가 모두 연결되어 있습니다.') : null,
+      loose.length ? h('button', { type: 'button', class: 'btn btn-sm', onclick: function () { ta.value = (ta.value ? ta.value.replace(/\s*$/, '') + '\n' : '') + loose.map(function (p) { return p + ', , 1'; }).join('\n'); ta.focus(); } }, '연결 안 된 품번을 표에 넣기(모델은 직접 적기)') : null);
   }
 
   /* ── 틀 ─────────────────────────────────── */

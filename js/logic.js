@@ -80,7 +80,8 @@
   var ITEM_SYN = ['품번', '품목코드', '품목번호', '부품번호', '자재코드', '자재번호', '제품코드', 'partno', 'partnumber', 'p/n', 'pn', 'item', 'itemcode', '고객품번'];
   var NAME_SYN = ['품명', '품목명', '부품명', '제품명', '자재명', 'partname', 'description', '규격'];
   var CUST_SYN = ['고객사', '고객', '거래처', '거래처명', '발주처', '납품처', 'customer'];
-  var PO_SYN = ['발주번호', '발주no', 'po', 'pono', 'po번호', '오더번호', '주문번호', '발주서번호'];
+  var PO_SYN = ['발주번호', '발주no', 'po', 'pono', 'po번호', '납입지시번호', '납품지시번호', '오더번호', '주문번호', '발주서번호', '수주번호'];
+  var LINE_SYN = ['발주항번', '항번', '납입지시항번', '납품지시항번', 'line', 'lineno', 'poline'];
   var DATASETS = {
     stock: {
       label: '재고현황', hint: '제품별 재고(수기 → 엑셀). 품번·재고수량, 있으면 안전재고·기준일',
@@ -97,10 +98,14 @@
       fields: [
         { key: 'customer', label: '고객사', syn: CUST_SYN },
         { key: 'poNo', label: '발주번호', syn: PO_SYN },
+        { key: 'poLine', label: '발주 항번', syn: LINE_SYN },
         { key: 'item', label: '품번', required: true, syn: ITEM_SYN },
         { key: 'name', label: '품명', syn: NAME_SYN },
-        { key: 'dueDate', label: '납기일', required: true, type: 'date', syn: ['납기일', '납기', '납기일자', '납품요청일', '납품예정일', '입고요청일', '요청납기', '요청일', 'duedate', 'due'] },
-        { key: 'qty', label: '발주수량', required: true, type: 'num', syn: ['발주수량', '발주량', '주문수량', '오더수량', '요청수량', '수량', 'orderqty', 'qty'] }
+        // 포털(SRM) 납입지시 양식: 「납기요청일시」(2026-10-22 13:00:00)가 납기, 「납품예정일」은 비어 있는 경우가 많아 뒤로 둡니다
+        { key: 'dueDate', label: '납기일', required: true, type: 'date', syn: ['납기일', '납기', '납기일자', '납기요청일시', '납기요청일', '납입요청일', '납품요청일', '납품요청일시', '입고요청일', '요청납기', '납품예정일', '요청일', 'duedate', 'due'] },
+        // 한 행 = 납입지시 1건이면 「납입지시수량」이 그 행의 수량입니다(「수주수량」은 같은 수주의 합계라 행마다 더하면 겹칩니다)
+        { key: 'qty', label: '발주수량', required: true, type: 'num', syn: ['발주수량', '납입지시수량', '납품지시수량', '발주량', '주문수량', '오더수량', '요청수량', '수량', 'orderqty', 'qty'] },
+        { key: 'doneQty', label: '기납품수량', type: 'num', syn: ['기납품수량', '납품완료수량', '납품수량', '입고수량', 'shippedqty'] }
       ]
     },
     deliveries: {
@@ -130,13 +135,16 @@
   var DATASET_KEYS = ['stock', 'orders', 'deliveries', 'results'];
   function normHeader(s) { return str(s).toLowerCase().replace(/[\s_()\[\]\-·.:/#]/g, ''); }
   function fieldCands(f) { return [normHeader(f.label)].concat(f.syn.map(normHeader)); }
-  /** 머리행 → {필드키: 열 번호}. 이름이 정확히 같은 것 먼저, 다음 동의어 순서대로 */
-  function guessMapping(headers, dsKey) {
+  /** 머리행 → {필드키: 열 번호}. 이름이 정확히 같은 것 먼저, 다음 동의어 순서대로.
+      rows(머리행 아래 몇 행)를 주면 값이 하나도 없는 열은 건너뜁니다 — 포털 양식에 「납품예정일」처럼 늘 비어 있는 열이 있어서 */
+  function guessMapping(headers, dsKey, rows) {
     var hs = (headers || []).map(normHeader), used = {}, map = {};
+    var data = Array.isArray(rows) ? rows.filter(function (r) { return r && r.some(function (c) { return str(c) !== ''; }); }) : [];
+    function empty(i) { return data.length > 0 && !data.some(function (r) { return str(r[i]) !== ''; }); }
     DATASETS[dsKey].fields.forEach(function (f) {
       var cands = fieldCands(f);
       for (var c = 0; c < cands.length; c++) {
-        for (var i = 0; i < hs.length; i++) if (hs[i] && hs[i] === cands[c] && !used[i]) { map[f.key] = i; used[i] = true; return; }
+        for (var i = 0; i < hs.length; i++) if (hs[i] && hs[i] === cands[c] && !used[i] && !empty(i)) { map[f.key] = i; used[i] = true; return; }
       }
     });
     return map;
@@ -182,10 +190,10 @@
   function headerSignature(headers) { return (headers || []).map(normHeader).join('|'); }
   /** 파일 이름에서 고객사 이름 추정 — 「고객사A_발주서.xlsx」 → 「고객사A」 (밑줄·공백 앞 첫 덩어리) */
   function customerFromFileName(fileName) {
-    var base = str(fileName).replace(/\.[^.]+$/, '');
+    var base = str(fileName).replace(/\.[^.]+$/, '').replace(/^\s*\d+[.)]\s*/, ''); // 「1. 고객사 발주서」의 앞 번호
     var m = base.match(/^([^_\s\-]+)[_\s\-]/);
     if (!m) return '';
-    if (/^\d+$/.test(m[1]) || /발주|납품|재고|실적|샘플|가상|예시/.test(m[1])) return '';
+    if (/^\d+$/.test(m[1]) || /발주|납품|재고|실적|샘플|가상|예시/.test(m[1]) || /^(고객사|거래처|협력사)$/.test(m[1])) return '';
     return m[1];
   }
 
@@ -243,14 +251,17 @@
   }
 
   // ── 4. 설정 ──────────────────────────────────────────
-  /* 공정 설정: 이름 · 순서(배열 순서) · 인원 · 근무시간/일 · 표준(개/인시, 비우면 실적 평균) · 일 목표(선택)
-     가용 인시/일 = 인원 × 근무시간. 마지막 공정의 실적이 완성품(재고 증가)입니다(1단계 가정). */
+  /* 공정 설정: 이름 · 순서(배열 순서 = 흐름) · 인원 · 근무시간/일 · 표준(개/인시, 비우면 실적 평균) · 일 목표(선택) · 리드타임(일, 안전재고 산식)
+     가용 인시/일 = 인원 × 근무시간. 마지막 공정의 실적이 완성품(재고 증가)입니다.
+     처음 값은 현장 재고 체크 양식의 공정 열(뒤 공정부터 적힌 것을 흐름 순서로)입니다. */
   function defaultProcesses() {
     return [
-      { name: '절단', headcount: 3, shiftHours: 8, stdRate: null, dailyTarget: null },
-      { name: '용접', headcount: 4, shiftHours: 8, stdRate: null, dailyTarget: null },
-      { name: '도장', headcount: 2, shiftHours: 8, stdRate: null, dailyTarget: null },
-      { name: '조립', headcount: 3, shiftHours: 8, stdRate: null, dailyTarget: null }
+      { name: '가접', headcount: 3, shiftHours: 8, stdRate: null, dailyTarget: null, leadDays: null },
+      { name: '로봇', headcount: 3, shiftHours: 8, stdRate: null, dailyTarget: null, leadDays: null },
+      { name: '사상', headcount: 2, shiftHours: 8, stdRate: null, dailyTarget: null, leadDays: null },
+      { name: 'MT', headcount: 1, shiftHours: 8, stdRate: null, dailyTarget: null, leadDays: null },
+      { name: '가공', headcount: 2, shiftHours: 8, stdRate: null, dailyTarget: null, leadDays: null },
+      { name: '도킹', headcount: 2, shiftHours: 8, stdRate: null, dailyTarget: null, leadDays: null }
     ];
   }
   function defaultSettings() {
@@ -268,6 +279,13 @@
       effDays: 5,            // 최근 능률을 보는 근무일 수
       workdays: [1, 2, 3, 4, 5],
       holidays: [],
+      // 안전재고 산식: 평균 일 출하대수(= 월 물량 ÷ 근무일수) × 리드타임(일)
+      monthWorkdays: null,   // 한 달 근무일수. 비우면 근무 요일·휴일로 셈
+      safetyMonth: '',       // 월 물량을 볼 달(YYYY-MM). 비우면 기준일이 든 달
+      finishLeadDays: null,  // 완성재고(출하 대기) 리드타임(일). 비우면 산식 안 씀
+      monthQty: {},          // 품번(모델)별 월 물량 직접 입력 — 있으면 발주서 합계보다 먼저
+      itemLinks: [],         // 발주 품번 → 재고 모델 [{ part, model, perUnit }]
+      linkMode: 'set',       // 'set'(세트: 가장 많이 필요한 품번 기준) | 'sum'(합계)
       processes: defaultProcesses()
     };
   }
@@ -276,6 +294,13 @@
     var d = defaultSettings();
     if (!s || typeof s !== 'object') return d;
     Object.keys(d).forEach(function (k) { if (s[k] !== undefined && k !== 'processes') d[k] = s[k]; });
+    var mw = optNum(d.monthWorkdays); d.monthWorkdays = mw != null && mw > 0 ? Math.min(31, mw) : null;
+    var fl = optNum(d.finishLeadDays); d.finishLeadDays = fl != null && fl > 0 ? fl : null;
+    d.safetyMonth = /^\d{4}-\d\d$/.test(str(d.safetyMonth)) ? str(d.safetyMonth) : '';
+    var mq = {}; if (d.monthQty && typeof d.monthQty === 'object') Object.keys(d.monthQty).forEach(function (k) { var v = optNum(d.monthQty[k]); if (normItem(k) && v != null && v >= 0) mq[normItem(k)] = v; });
+    d.monthQty = mq;
+    d.itemLinks = (Array.isArray(d.itemLinks) ? d.itemLinks : []).map(function (l) { return { part: normItem(l && l.part), model: normItem(l && l.model), perUnit: optNum(l && l.perUnit) > 0 ? optNum(l.perUnit) : 1 }; }).filter(function (l) { return l.part && l.model; });
+    d.linkMode = d.linkMode === 'sum' ? 'sum' : 'set';
     d.baseDate = parseDate(d.baseDate) || '';
     ['horizonDays', 'runRateDays', 'rateDays', 'urgentDays', 'overloadPct', 'slackPct', 'effLowPct', 'effDays', 'defaultSafety'].forEach(function (k) {
       var v = optNum(d[k]); d[k] = v === null || v < 0 ? defaultSettings()[k] : v;
@@ -286,7 +311,7 @@
     d.holidays = (Array.isArray(d.holidays) ? d.holidays : []).map(parseDate).filter(Boolean);
     if (Array.isArray(s.processes)) {
       var ps = s.processes.map(function (p) {
-        return { name: str(p && p.name), headcount: optNum(p.headcount), shiftHours: optNum(p.shiftHours), stdRate: optNum(p.stdRate) > 0 ? optNum(p.stdRate) : null, dailyTarget: optNum(p.dailyTarget) > 0 ? optNum(p.dailyTarget) : null };
+        return { name: str(p && p.name), headcount: optNum(p.headcount), shiftHours: optNum(p.shiftHours), stdRate: optNum(p.stdRate) > 0 ? optNum(p.stdRate) : null, dailyTarget: optNum(p.dailyTarget) > 0 ? optNum(p.dailyTarget) : null, leadDays: optNum(p.leadDays) > 0 ? optNum(p.leadDays) : null };
       }).filter(function (p) { return p.name; });
       var seen = {};
       d.processes = ps.filter(function (p) { if (seen[p.name]) return false; seen[p.name] = 1; return true; });
@@ -353,16 +378,23 @@
     });
     return { list: out, added: added, dup: dup };
   }
-  function orderKey(o) { return [o.customer || '', o.poNo || '', o.item, o.dueDate].concat(o.poNo ? [] : [o.qty]).join('|'); }
-  /** 발주서: 같은 고객사·발주번호·품번·납기 → 새 파일 값으로 바꿈(발주 변경 반영). 발주번호가 없으면 수량까지 같아야 같은 행 */
+  function orderKey(o) { return [o.customer || '', o.poNo || '', o.poLine || '', o.item, o.dueDate].concat(o.poNo ? [] : [o.qty]).join('|'); }
+  /** 발주서: 같은 고객사·발주번호·항번·품번·납기 → 새 파일 값으로 바꿈(발주 변경 반영). 발주번호가 없으면 수량까지 같아야 같은 행.
+      한 파일 안에서 같은 열쇠가 여러 행이면(같은 수주를 1대씩 나눈 납입지시 등) 수량을 더해 한 발주로 봅니다 */
   function mergeOrders(list, add, fileName) {
     var idx = {}, out = list.slice(), added = 0, updated = 0, same = 0;
     out.forEach(function (o, i) { idx[orderKey(o)] = i; });
+    var inFile = {}, folded = [];
     add.forEach(function (o) {
+      var k = orderKey(o);
+      if (o.poNo && inFile[k]) { inFile[k].qty += o.qty; if (o.doneQty != null) inFile[k].doneQty = (inFile[k].doneQty || 0) + o.doneQty; return; }
+      var c = Object.assign({}, o); inFile[k] = c; folded.push(c);
+    });
+    folded.forEach(function (o) {
       var k = orderKey(o), rec = Object.assign({}, o, { file: fileName || o.file || '' });
       if (idx[k] !== undefined) {
         var old = out[idx[k]];
-        if (old.qty === rec.qty && (old.name || '') === (rec.name || '')) { same++; return; }
+        if (old.qty === rec.qty && (old.name || '') === (rec.name || '') && (old.doneQty || 0) === (rec.doneQty || 0)) { same++; return; }
         out[idx[k]] = Object.assign({ id: old.id }, rec); updated++;
       } else { idx[k] = out.length; out.push(Object.assign({ id: newId('o') }, rec)); added++; }
     });
@@ -394,11 +426,278 @@
     return { date: d, file: fileName || '', rows: order.map(function (k) { return by[k]; }), mixedDates: uniq(dates).length > 1 };
   }
 
+
+  // ── 6-2. 재고 체크(모델 × 공정 재공) — 현장 수기 양식을 엑셀로 옮긴 일일 시트 ──────
+  /* 양식: 「체크시간」 칸(날짜·시각, 금일 출하분 제외) 아래에 머리행
+       모델 | 출하 | 완성 | (공정 열 — 뒤 공정부터 앞 공정 순서) … | 맨 오른쪽 공정(투입 누계)
+     · 출하 = 지금까지 나간 누계, 완성 = 완성재고, 공정 열 = 그 공정에 있는(들어와 기다리거나 작업 중인) 수량
+     · 맨 오른쪽 열이 다른 열의 합과 같으면(또는 크면) 「투입 누계」로 봅니다 — 그 공정에 머무는 수량 = 누계 − 나머지 합
+     · 공정 P 를 끝낸 누계 = 출하 + 완성 + P 보다 뒤 공정 열의 합. 두 체크 사이 이 누계의 차이 = 그 사이 P 공정 실적
+     시트는 날짜마다 하나(시트 이름 「2026.10.19」 또는 체크시간 칸의 날짜). 같은 날 시트가 여럿이면 이른 시각 것을 씁니다. */
+  var CHECK_MODEL = /^(모델|품번|품목|기종|차종|제품)$/;
+  var CHECK_SHIP = /^(출하|출하누계|출고|출고누계|납품|납품누계)$/;
+  var CHECK_STOCK = /^(완성|완성품|완성재고|제품재고|재고)$/;
+  var CHECK_ALIAS = { '로보트': '로봇' };
+  function checkHeaderName(v) { var s = str(v).replace(/\s+/g, ''); return CHECK_ALIAS[s] || s; }
+  function findCheckHeader(aoa) {
+    for (var i = 0; i < Math.min((aoa || []).length, 15); i++) {
+      var row = aoa[i] || [];
+      for (var c = 0; c < row.length; c++) {
+        if (!CHECK_MODEL.test(checkHeaderName(row[c]))) continue;
+        var cols = [], ship = -1, stock = -1;
+        for (var j = c + 1; j < row.length && str(row[j]) !== ''; j++) {
+          var nm = checkHeaderName(row[j]);
+          if (CHECK_SHIP.test(nm) && ship < 0) { ship = j; continue; }
+          if (CHECK_STOCK.test(nm) && stock < 0) { stock = j; continue; }
+          if (row[j] instanceof Date || CHECK_MODEL.test(nm)) break;
+          cols.push({ idx: j, name: nm });
+        }
+        if (ship >= 0 && stock >= 0 && cols.length >= 2) return { row: i, col: c, ship: ship, stock: stock, stages: cols };
+      }
+    }
+    return null;
+  }
+  /** 칸 값 → 수량. 빈 칸 = 0, 「106완」「86중」처럼 숫자 뒤 글자는 떼고, 오류 값(#VALUE!)은 null */
+  function checkNum(v) {
+    if (v == null || str(v) === '') return 0;
+    if (typeof v === 'number') return isFinite(v) && v >= 0 ? v : null;
+    var n = parseNum(v);
+    if (n !== null) return n;
+    var m = str(v).replace(/,/g, '').match(/^(\d+(?:\.\d+)?)\s*[가-힣a-zA-Z]{0,3}$/);
+    return m ? Number(m[1]) : null;
+  }
+  /** 「2026-10-19\n07시 30분」 · Date · 「2026.09.01.1600」 → { date, minutes } */
+  function checkWhen(v) {
+    if (v instanceof Date) { var d = parseDate(v); return d ? { date: d, minutes: v.getHours() * 60 + v.getMinutes() || null } : null; }
+    var s = str(v); if (!s) return null;
+    var m = s.match(/(\d{4})\s*[-./년]\s*(\d{1,2})\s*[-./월]\s*(\d{1,2})/);
+    if (!m) return null;
+    var date = validYmd(+m[1], +m[2], +m[3]);
+    if (!date) return null;
+    var rest = s.slice(m.index + m[0].length), t;
+    var minutes = null;
+    if ((t = rest.match(/(\d{1,2})\s*시\s*(?:(\d{1,2})\s*분)?/))) minutes = +t[1] * 60 + (t[2] ? +t[2] : 0);
+    else if ((t = rest.match(/(\d{1,2}):(\d{2})/))) minutes = +t[1] * 60 + +t[2];
+    else if ((t = rest.match(/^\s*[._ -]\s*(\d{2})(\d{2})\b/))) minutes = +t[1] * 60 + +t[2];
+    return { date: date, minutes: minutes };
+  }
+  /** 시트 하나 → 체크 1건 { date, minutes, sheet, flow:[앞 공정 → 뒤 공정], cumFirst, rows:[{item, ship, stock, wip:{공정:수량}, started}] } 또는 { error } 또는 null(양식 아님) */
+  function parseCheckSheet(aoa, sheetName) {
+    var hd = findCheckHeader(aoa);
+    if (!hd) return null;
+    var when = null;
+    for (var i = 0; i < hd.row && !when; i++) {
+      var row = aoa[i] || [];
+      for (var c = 0; c < row.length && !when; c++) {
+        if (/체크\s*시간|체크\s*일시|조사\s*일시|기준\s*일시|체크일|조사일|기준일/.test(str(row[c]))) {
+          for (var k = c + 1; k < row.length; k++) if (str(row[k]) !== '' || row[k] instanceof Date) { when = checkWhen(row[k]); break; }
+        }
+      }
+    }
+    if (!when) when = checkWhen(sheetName);
+    if (!when) return { error: 'no_date', sheet: sheetName };
+    var stages = hd.stages, rows = [], bad = 0;
+    for (var r = hd.row + 1; r < aoa.length; r++) {
+      var line = aoa[r] || [], model = str(line[hd.col]);
+      if (!model || /^(합\s*계|소\s*계|총\s*계|계|total)$/i.test(model)) break;
+      var o = { item: normItem(model), ship: checkNum(line[hd.ship]), stock: checkNum(line[hd.stock]), vals: {} };
+      stages.forEach(function (s) { o.vals[s.name] = checkNum(line[s.idx]); });
+      if (o.ship === null || o.stock === null || stages.some(function (s) { return o.vals[s.name] === null; })) { bad++; continue; }
+      rows.push(o);
+    }
+    if (!rows.length) return { error: 'no_rows', sheet: sheetName };
+    if (rows.every(function (o) { return o.ship + o.stock + sum(stages, function (s) { return o.vals[s.name]; }) === 0; })) return { error: 'empty', sheet: sheetName };
+    // 맨 오른쪽 공정 열이 「투입 누계」인지 — 값이 있는 모든 행에서 나머지 합 이상이고 한 행이라도 0 보다 크면
+    var last = stages[stages.length - 1].name;
+    function others(o) { var t = o.ship + o.stock; stages.forEach(function (s) { if (s.name !== last) t += o.vals[s.name]; }); return t; }
+    var cumFirst = rows.some(function (o) { return o.vals[last] > 0; }) && rows.every(function (o) { return o.vals[last] === 0 || o.vals[last] >= others(o) - 1e-9; });
+    var flow = stages.map(function (s) { return s.name; }).reverse();
+    var outRows = rows.map(function (o) {
+      var wip = {}, started;
+      stages.forEach(function (s) { wip[s.name] = o.vals[s.name]; });
+      if (cumFirst) { started = o.vals[last] || others(o); wip[last] = Math.max(0, started - others(o)); }
+      else started = others(o) + o.vals[last];
+      return { item: o.item, ship: o.ship, stock: o.stock, wip: wip, started: started };
+    });
+    return { date: when.date, minutes: when.minutes, sheet: sheetName, flow: flow, cumFirst: cumFirst, rows: outRows, badRows: bad };
+  }
+  function isCheckSheet(aoa) { return !!findCheckHeader(aoa); }
+  /** 통합문서(시트 목록 [{name, aoa}]) → { snaps(날짜 오래된 순), skipped:[{sheet, why}] } */
+  function parseCheckBook(sheets) {
+    var by = {}, skipped = [];
+    (sheets || []).forEach(function (sh) {
+      var p = parseCheckSheet(sh.aoa, sh.name);
+      if (!p) { skipped.push({ sheet: sh.name, why: '재고 체크 양식이 아님(주차 집계 등)' }); return; }
+      if (p.error) { skipped.push({ sheet: sh.name, why: p.error === 'no_date' ? '체크 날짜를 찾지 못함(빈 양식)' : p.error === 'empty' ? '값이 모두 비어 있음' : '모델 행이 없음' }); return; }
+      var old = by[p.date];
+      var tm = function (x) { return x.minutes == null ? 9999 : x.minutes; };
+      if (old) {
+        var keep = tm(p) < tm(old) ? p : old, drop = keep === p ? old : p;
+        skipped.push({ sheet: drop.sheet, why: '같은 날(' + p.date + ') 다른 시트 「' + keep.sheet + '」를 씀(이른 시각 기준)' });
+        by[p.date] = keep;
+      } else by[p.date] = p;
+    });
+    return { snaps: Object.keys(by).sort().map(function (d) { return by[d]; }), skipped: skipped };
+  }
+  /** 공정 P 를 끝낸 누계 = 출하 + 완성 + P 보다 뒤 공정에 있는 수량 */
+  function checkDone(row, flow, proc) {
+    var k = flow.indexOf(proc);
+    if (k < 0) return null;
+    var t = row.ship + row.stock;
+    for (var j = k + 1; j < flow.length; j++) t += row.wip[flow[j]] || 0;
+    return t;
+  }
+  /** 체크 목록 → 두 체크 사이 공정별 실적(그 사이 첫 날짜로 기록) · 출하. 줄어든 값(정정·재작업)은 0 으로 두고 셉니다 */
+  function resultsFromChecks(snaps) {
+    var list = (snaps || []).slice().sort(function (a, b) { return a.date < b.date ? -1 : a.date > b.date ? 1 : 0; });
+    var out = [], ships = [], negative = 0, drops = [];
+    for (var i = 1; i < list.length; i++) {
+      var a = list[i - 1], b = list[i], gap = daysBetween(a.date, b.date);
+      var prev = {}; a.rows.forEach(function (r) { prev[r.item] = r; });
+      b.rows.forEach(function (rb) {
+        var ra = prev[rb.item];
+        if (!ra) return; // 새로 생긴 모델 행은 다음 체크부터
+        b.flow.forEach(function (p) {
+          if (a.flow.indexOf(p) < 0) return;
+          var q = checkDone(rb, b.flow, p) - checkDone(ra, a.flow, p);
+          if (q < 0) { negative++; drops.push({ from: a.date, to: b.date, item: rb.item, what: p, diff: q }); return; }
+          if (q > 0) out.push({ date: a.date, process: p, item: rb.item, qty: q, workers: null, hours: null, note: '재고 체크 차이 ' + shortDate(a.date) + '→' + shortDate(b.date) + (gap > 1 ? ' (' + gap + '일 간격)' : ''), source: '재고체크' });
+        });
+        var s = rb.ship - ra.ship;
+        if (s > 0) ships.push({ date: a.date, item: rb.item, qty: s });
+        else if (s < 0) { negative++; drops.push({ from: a.date, to: b.date, item: rb.item, what: '출하', diff: s }); }
+      });
+    }
+    return { results: out, ships: ships, negative: negative, drops: drops };
+  }
+  /** 체크 1건 → 재고현황(완성재고 = 재고, 공정 재공은 wip 로 같이 둠) */
+  function stockFromCheck(snap, fileName) {
+    return {
+      date: snap.date, minutes: snap.minutes, file: fileName || snap.sheet || '', source: 'check', flow: snap.flow.slice(),
+      // 맨 앞 공정 열이 투입 누계면 그 공정에 머무는 수량은 양식에 따로 없습니다 → 안전재고 판정에서 「모름」
+      unknownWip: snap.cumFirst ? [snap.flow[0]] : [],
+      rows: snap.rows.map(function (r) { return { item: r.item, name: '', stock: r.stock, safety: null, rows: 1, wip: Object.assign({}, r.wip), ship: r.ship }; }),
+      mixedDates: false
+    };
+  }
+  /** 같은 날 체크는 새 것으로 바꿔 넣음 */
+  function mergeChecks(list, add) {
+    var by = {}; (list || []).forEach(function (s) { by[s.date] = s; });
+    var added = 0, replaced = 0;
+    (add || []).forEach(function (s) { if (by[s.date]) replaced++; else added++; by[s.date] = s; });
+    return { list: Object.keys(by).sort().map(function (d) { return by[d]; }), added: added, replaced: replaced };
+  }
+  /** 체크 1건 → 현장 양식 모양의 표(엑셀 시트로 쓰면 다시 가져올 수 있음). flow 는 앞 공정 → 뒤 공정 */
+  function checkSheetAoa(snap, flow, models) {
+    flow = flow || snap.flow;
+    var cols = flow.slice().reverse(); // 양식은 뒤 공정부터
+    var first = flow[0];
+    var rows = models || (snap ? snap.rows.map(function (r) { return r.item; }) : []);
+    var by = {}; ((snap && snap.rows) || []).forEach(function (r) { by[r.item] = r; });
+    var hm = snap && snap.minutes != null ? ' ' + pad(Math.floor(snap.minutes / 60)) + '시 ' + pad(snap.minutes % 60) + '분' : '';
+    var aoa = [[], [null, '체크시간', snap && snap.date ? snap.date + '\n' + hm.trim() : '', '금일 출하분\n제외'], [], [null, '모델', '출하', '완성'].concat(cols)];
+    var tot = cols.map(function () { return 0; }), totStock = 0;
+    rows.forEach(function (m) {
+      var r = by[m];
+      var line = [null, m, r ? r.ship : null, r ? r.stock || null : null];
+      cols.forEach(function (c, i) {
+        var v = r ? (c === first ? r.started : r.wip[c] || null) : null;
+        line.push(v); if (c !== first && v) tot[i] += v;
+      });
+      if (r) totStock += r.stock;
+      aoa.push(line);
+    });
+    aoa.push([null, '합계', null, totStock].concat(cols.map(function (c, i) { return c === first ? null : tot[i]; })));
+    return aoa;
+  }
+  /** 입력 화면 값 → 체크 1건. vals: { 모델: { ship, stock, 공정: 수량 } }, flow 앞 → 뒤. 맨 앞 공정은 누계를 자동으로(나머지 합 + 그 공정에 있는 수량) */
+  function buildCheck(input, flow) {
+    var errors = {}, rows = [];
+    var date = parseDate(input.date);
+    if (!date) errors.date = '체크 날짜를 골라 주세요.';
+    var minutes = null, t = str(input.time).match(/^(\d{1,2}):(\d{2})/);
+    if (t) minutes = +t[1] * 60 + +t[2];
+    Object.keys(input.vals || {}).forEach(function (m) {
+      var v = input.vals[m], item = normItem(m);
+      if (!item) return;
+      var o = { item: item, ship: 0, stock: 0, wip: {}, started: 0 }, any = false;
+      ['ship', 'stock'].concat(flow).forEach(function (k) {
+        var raw = v[k];
+        if (raw == null || str(raw) === '') { if (k === 'ship' || k === 'stock') o[k] = 0; else o.wip[k] = 0; return; }
+        var n = parseNum(raw);
+        if (n === null || Math.floor(n) !== n) { errors[m + '|' + k] = '0 이상의 정수로 적어 주세요.'; return; }
+        any = true;
+        if (k === 'ship' || k === 'stock') o[k] = n; else o.wip[k] = n;
+      });
+      if (!any) return;
+      o.started = o.ship + o.stock; flow.forEach(function (p) { o.started += o.wip[p] || 0; });
+      rows.push(o);
+    });
+    if (!rows.length && !errors.date) errors.rows = '한 모델 이상 적어 주세요.';
+    var ok = !Object.keys(errors).length;
+    return { ok: ok, errors: errors, snap: ok ? { date: date, minutes: minutes, sheet: '입력', flow: flow.slice(), cumFirst: true, rows: rows, source: '입력' } : null };
+  }
+
+  // ── 6-3. 발주 품번 → 재고 모델 연결 · 월 물량 · 안전재고 산식 ─────────────
+  /* 발주서는 고객사 품번(자재코드), 재고 체크는 모델 단위입니다. 설정의 연결표 { part, model, perUnit(1대당 개수) } 로 발주를 모델 수량(대)으로 바꿉니다.
+     · 「세트」(기본): 한 모델에 품번 여러 개가 연결되면 납기·고객사마다 (품번 수량 ÷ 대당 개수) 가운데 가장 큰 값 = 필요한 대수
+     · 「합계」: 그냥 더함(연결된 품번이 서로 다른 제품일 때) */
+  function linkMap(links) {
+    var m = {};
+    (links || []).forEach(function (l) { var p = normItem(l && l.part); if (p && normItem(l.model)) m[p] = { model: normItem(l.model), perUnit: l.perUnit > 0 ? +l.perUnit : 1 }; });
+    return m;
+  }
+  function applyLinks(rows, links, mode, dateKey) {
+    var lm = linkMap(links);
+    if (!Object.keys(lm).length) return rows.slice();
+    var out = [], groups = {}, order = [];
+    rows.forEach(function (o) {
+      var l = lm[o.item];
+      if (!l) { out.push(o); return; }
+      var k = [o.customer || '', l.model, o[dateKey]].join('|');
+      if (!groups[k]) { groups[k] = { base: o, model: l.model, parts: {}, done: {} }; order.push(k); }
+      var g = groups[k];
+      g.parts[o.item] = (g.parts[o.item] || 0) + o.qty / l.perUnit;
+      if (o.doneQty != null) g.done[o.item] = (g.done[o.item] || 0) + o.doneQty / l.perUnit;
+    });
+    order.forEach(function (k) {
+      var g = groups[k], parts = Object.keys(g.parts);
+      var pick = function (obj) { var vs = parts.map(function (p) { return obj[p] || 0; }); return mode === 'sum' ? sum(vs) : Math.max.apply(null, vs); };
+      var rec = Object.assign({}, g.base, { item: g.model, name: '연결: ' + parts.join(', '), poNo: '', poLine: '', linkedParts: parts, qty: Math.ceil(pick(g.parts) - 1e-9) });
+      if (Object.keys(g.done).length) rec.doneQty = Math.floor(pick(g.done) + 1e-9);
+      rec.id = 'L' + k;
+      out.push(rec);
+    });
+    return out;
+  }
+  function monthDays(ym) { var y = +ym.slice(0, 4), m = +ym.slice(5, 7); var out = []; for (var d = 1; d <= 31; d++) { var iso = validYmd(y, m, d); if (iso) out.push(iso); } return out; }
+  /** 품번(모델)별 월 물량 · 평균 일 출하대수. 월 물량 = 설정에 직접 적은 값, 없으면 그 달 납기 발주수량 합 */
+  function monthlyDemand(orders, st, base) {
+    var ym = /^\d{4}-\d\d$/.test(st.safetyMonth || '') ? st.safetyMonth : base.slice(0, 7);
+    var days = monthDays(ym);
+    var calWd = days.filter(function (d) { return isWorkday(d, st); }).length;
+    var wd = st.monthWorkdays > 0 ? st.monthWorkdays : calWd;
+    var qty = {}, dues = [];
+    orders.forEach(function (o) { if (o.dueDate && o.dueDate.slice(0, 7) === ym) { qty[o.item] = (qty[o.item] || 0) + o.qty; dues.push(o.dueDate); } });
+    var src = {};
+    Object.keys(qty).forEach(function (k) { src[k] = '발주서'; });
+    Object.keys(st.monthQty || {}).forEach(function (k) { var v = optNum(st.monthQty[k]); if (v != null && v >= 0) { qty[normItem(k)] = v; src[normItem(k)] = '설정'; } });
+    dues.sort();
+    var cover = dues.length ? { from: dues[0], to: dues[dues.length - 1] } : null;
+    var partial = !!cover && (daysBetween(days[0], cover.from) > 6 || daysBetween(cover.to, days[days.length - 1]) > 6);
+    var avg = {};
+    Object.keys(qty).forEach(function (k) { avg[k] = wd > 0 ? qty[k] / wd : 0; });
+    return { month: ym, workdays: wd, calWorkdays: calWd, qty: qty, src: src, avg: avg, cover: cover, partial: partial };
+  }
+  /** 안전재고 = 평균 일 출하대수 × 리드타임(일), 올림 */
+  function safetyQty(avgDaily, leadDays) { return avgDaily > 0 && leadDays > 0 ? Math.ceil(avgDaily * leadDays - 1e-9) : null; }
+
   // ── 7. 계산 ──────────────────────────────────────────
   function manHours(r) { return r.hours == null ? null : (r.workers == null ? 1 : r.workers) * r.hours; }
   /** 발주에 납품을 붙입니다 — ① 발주번호가 같은 것 ② 남은 것은 같은 품번(고객사가 둘 다 있으면 같아야)에 납기 빠른 순 */
   function allocateDeliveries(orders, deliveries) {
-    var os = orders.map(function (o) { return Object.assign({}, o, { shipped: 0 }); });
+    // 발주서에 기납품수량(포털의 「납품수량」)이 있으면 그만큼은 이미 나간 것으로 시작합니다
+    var os = orders.map(function (o) { return Object.assign({}, o, { shipped: Math.min(o.qty, Math.max(0, o.doneQty || 0)) }); });
     os.sort(function (a, b) { return a.item < b.item ? -1 : a.item > b.item ? 1 : a.dueDate < b.dueDate ? -1 : a.dueDate > b.dueDate ? 1 : str(a.poNo) < str(b.poNo) ? -1 : str(a.poNo) > str(b.poNo) ? 1 : 0; });
     function compat(o, d) { return o.item === d.item && (!o.customer || !d.customer || o.customer === d.customer); }
     function fill(cands, left) {
@@ -463,7 +762,15 @@
     var finish = procNames[procNames.length - 1];
     var stock = db.stock || { date: '', rows: [] };
     var snap = stock.date || '';
-    var results = (db.results || []).filter(function (r) { return r && r.date && r.item && r.process; });
+    var allResults = (db.results || []).filter(function (r) { return r && r.date && r.item && r.process; });
+    // 재고 체크 차이로 만든 실적은 같은 날·같은 공정에 직접 넣은 실적이 있으면 빼고 씁니다(두 번 세지 않게)
+    var manual = {};
+    allResults.forEach(function (r) { if (r.source !== '재고체크') manual[r.date + '|' + r.process] = 1; });
+    var results = allResults.filter(function (r) { return r.source !== '재고체크' || !manual[r.date + '|' + r.process]; });
+    var orders = applyLinks(db.orders || [], st.itemLinks, st.linkMode, 'dueDate');
+    var deliveries = applyLinks(db.deliveries || [], st.itemLinks, st.linkMode, 'date');
+    var demand = monthlyDemand(orders, st, base);
+    var useFormula = st.finishLeadDays > 0 || st.processes.some(function (p) { return p.leadDays > 0; });
     var warnings = [];
     if (!stock.rows || !stock.rows.length) warnings.push({ code: 'no_stock', text: '재고현황이 없어 기초재고를 0 으로 봅니다.' });
     else if (!snap) warnings.push({ code: 'no_stock_date', text: '재고현황 기준일이 없어 모든 실적·납품을 재고에 반영했습니다. 가져오기에서 기준일을 적어 주세요.' });
@@ -471,18 +778,21 @@
     var unknownProc = uniq(results.map(function (r) { return r.process; }).filter(function (p) { return procNames.indexOf(p) < 0; }));
     if (unknownProc.length) warnings.push({ code: 'unknown_process', text: '설정에 없는 공정 실적: ' + unknownProc.join(', ') + ' — 공정 분석에는 나오지만 재고·부하 계산에서는 빠집니다.' });
 
-    var alloc = allocateDeliveries(db.orders || [], db.deliveries || []);
+    if (useFormula && demand.partial) warnings.push({ code: 'month_partial', text: demand.month + ' 발주가 ' + demand.cover.from + ' ~ ' + demand.cover.to + ' 납기만 있어 월 물량이 적게 잡혔을 수 있습니다 — 한 달 치 발주서를 넣거나 설정에서 월 물량을 직접 적어 주세요.' });
+    if (useFormula && !Object.keys(demand.qty).length) warnings.push({ code: 'month_none', text: demand.month + ' 납기 발주가 없어 안전재고 산식(월 물량 ÷ 근무일수 × 리드타임)을 쓰지 못했습니다.' });
+    var alloc = allocateDeliveries(orders, deliveries);
     alloc.unmatched.forEach(function (u) { warnings.push({ code: 'excess_delivery', text: u.date + ' ' + u.item + ' 납품 ' + u.qty + ' 가운데 ' + u.excess + '개는 맞는 발주가 없습니다(발주서 누락 또는 다른 품번 표기).' }); });
 
     // 품번 모으기
     var items = {}, order = [];
     function it(code, name) {
-      if (!items[code]) { items[code] = { item: code, name: '', customers: [], opening: 0, hasStock: false, safety: st.defaultSafety, safetyFromFile: false, prod: 0, ship: 0, cum: {}, orders: [] }; order.push(code); }
+      if (!items[code]) { items[code] = { item: code, name: '', customers: [], opening: 0, hasStock: false, safety: st.defaultSafety, safetyFromFile: false, prod: 0, ship: 0, cum: {}, orders: [], wip0: null }; order.push(code); }
       if (name && !items[code].name) items[code].name = name;
       return items[code];
     }
     (stock.rows || []).forEach(function (s) {
       var x = it(s.item, s.name); x.opening += s.stock || 0; x.hasStock = true;
+      if (s.wip) x.wip0 = s.wip;
       if (s.safety != null) { x.safety = s.safety; x.safetyFromFile = true; }
     });
     alloc.orders.forEach(function (o) {
@@ -491,13 +801,13 @@
     });
     results.forEach(function (r) {
       if (procNames.indexOf(r.process) < 0) return;
+      if (snap && r.date < snap) return; // 재고 기준일 전 실적은 재고 계산에 쓰지 않음(그 품번만 있는 옛 실적으로 품번 줄을 만들지 않음)
       var x = it(r.item);
-      if (snap && r.date < snap) return;
       if (r.date > base) return;
       x.cum[r.process] = (x.cum[r.process] || 0) + r.qty;
       if (r.process === finish) x.prod += r.qty;
     });
-    (db.deliveries || []).forEach(function (d) {
+    deliveries.forEach(function (d) {
       var x = it(d.item, d.name);
       if (snap && d.date < snap) return;
       if (d.date > base) return;
@@ -510,6 +820,19 @@
     var rr = {};
     results.forEach(function (r) { if (r.process === finish && r.date >= rrFrom && r.date < base) rr[r.item] = (rr[r.item] || 0) + r.qty; });
 
+    // 안전재고: 재고현황의 안전재고 열 > 산식(평균 일 출하대수 × 완성재고 리드타임) > 기본값
+    order.forEach(function (code) {
+      var x = items[code];
+      x.monthQty = demand.qty[code] != null ? demand.qty[code] : null;
+      x.avgDaily = demand.avg[code] || 0;
+      x.safetySrc = x.safetyFromFile ? '재고현황' : '기본값';
+      if (!x.safetyFromFile) { var sq = safetyQty(x.avgDaily, st.finishLeadDays); if (sq != null) { x.safety = sq; x.safetySrc = '산식'; } }
+    });
+    if (stock.source === 'check') {
+      var stockItems = {}; (stock.rows || []).forEach(function (s) { stockItems[s.item] = 1; });
+      var loose = uniq(orders.filter(function (o) { return !stockItems[o.item]; }).map(function (o) { return o.item; }));
+      if (loose.length) warnings.push({ code: 'unlinked', text: '재고 체크 모델과 이어지지 않은 발주 품번 ' + loose.length + '개(' + loose.slice(0, 6).join(', ') + (loose.length > 6 ? ' …' : '') + ') — 설정 「발주 품번 → 재고 모델 연결」에 적어 주세요. 그 전까지는 재고 0 으로 봅니다.' });
+    }
     var rates = rateTable(results, st, base);
     var itemRows = [], orderRows = [];
     order.forEach(function (code) {
@@ -573,7 +896,7 @@
       if (!os.length) flags.push('발주 없음');
       if (overdueRemain) flags.push('납기 지난 미출하 ' + overdueRemain);
       itemRows.push({
-        item: code, name: x.name, customers: x.customers, opening: x.opening, prod: x.prod, ship: x.ship, onHand: onHand, safety: x.safety,
+        item: code, name: x.name, customers: x.customers, opening: x.opening, prod: x.prod, ship: x.ship, onHand: onHand, safety: x.safety, safetySrc: x.safetySrc, monthQty: x.monthQty, avgDaily: x.avgDaily,
         runRate: runRate, remainH: remainH, overdueRemain: overdueRemain, minProj: minProj, endStock: proj,
         shortQty: Math.max(0, x.safety - minProj), firstBelow: firstBelow, firstNeg: firstNeg, status: status, daily: daily,
         orderSum: orderSum, progress: orderSum > 0 ? gotSum / orderSum : null, cum: x.cum, flags: flags
@@ -585,7 +908,8 @@
 
     var load = processLoad(itemRows, items, st, base, horizonEnd, rates, finish);
     var perf = processPerformance(results, st, base);
-    var res = { base: base, horizonEnd: horizonEnd, snap: snap, finish: finish, settings: st, items: itemRows, orders: orderRows, load: load, perf: perf, warnings: warnings, rateFrom: rates.from, runRateFrom: rrFrom, runRateDays: rrDays.length };
+    var buffers = processBuffers(itemRows, items, st, stock.unknownWip || []);
+    var res = { base: base, horizonEnd: horizonEnd, snap: snap, finish: finish, settings: st, items: itemRows, orders: orderRows, load: load, perf: perf, buffers: buffers, demand: demand, warnings: warnings, rateFrom: rates.from, runRateFrom: rrFrom, runRateDays: rrDays.length, derived: allResults.length - results.length };
     res.alerts = buildAlerts(res);
     res.kpi = kpis(res);
     return res;
@@ -604,6 +928,7 @@
      필요 수량(품번) = 그 날까지 납기 미출하 잔량 + 안전재고 − 현재고 (0 미만은 0)
      공정 p 에서 더 만들 수량 = 필요 수량 − 이미 p 를 지나 완성 전인 수량(재공, 추정) */
   function processLoad(itemRows, items, st, base, horizonEnd, rates, finish) {
+    var procNames = st.processes.map(function (p) { return p.name; });
     var checkDates = uniq(itemRows.reduce(function (a, r) { return a.concat(r.daily.filter(function (d) { return d.out > 0 && d.date > base; }).map(function (d) { return d.date; })); }, []).concat([horizonEnd])).sort();
     var out = [];
     st.processes.forEach(function (p) {
@@ -612,7 +937,10 @@
       var wip = {};
       itemRows.forEach(function (r) {
         var x = items[r.item];
-        wip[r.item] = p.name === finish ? 0 : Math.max(0, (x.cum[p.name] || 0) - (x.cum[finish] || 0));
+        // 이미 p 를 지나 완성 전인 수량 = (재고 체크가 있으면) p 보다 뒤 공정에 있는 수량 + 체크 뒤 실적 차이
+        var down = 0;
+        if (x.wip0) { var k = procNames.indexOf(p.name); for (var j = k + 1; j < procNames.length; j++) down += x.wip0[procNames[j]] || 0; }
+        wip[r.item] = p.name === finish ? 0 : Math.max(0, down + (x.cum[p.name] || 0) - (x.cum[finish] || 0));
       });
       function reqAt(d) {
         var hrs = 0, qty = 0, by = [];
@@ -649,6 +977,25 @@
         process: p.name, headcount: p.headcount, shiftHours: p.shiftHours, dailyHours: dh, rate: rates.process(p.name),
         reqHours: full.hours, reqQty: full.qty, capHours: capH, workdays: wdH, ratio: capH > 0 ? full.hours / capH : null,
         worst: worst, level: level, shortHours: shortHours, addPeople: addPeople, spareHours: spareHours, by: full.by, noRate: noRate, points: points, wip: wip
+      });
+    });
+    return out;
+  }
+
+  /* 공정별 안전재고(재공) — 공정 P 에 있어야 할 수량 = 평균 일 출하대수 × P 리드타임(일).
+     지금 P 에 있는 수량 = 재고 체크의 P 열 + 체크 뒤 (앞 공정 실적 − P 실적). 재고 체크가 없으면 판정하지 않습니다. */
+  function processBuffers(itemRows, items, st, unknownWip) {
+    var names = st.processes.map(function (p) { return p.name; }), out = [];
+    st.processes.forEach(function (p, k) {
+      if (!(p.leadDays > 0)) return;
+      itemRows.forEach(function (r) {
+        var x = items[r.item];
+        if (!(x.avgDaily > 0)) return;
+        var safety = safetyQty(x.avgDaily, p.leadDays);
+        var now = null;
+        if (x.wip0 && x.wip0[p.name] != null && unknownWip.indexOf(p.name) < 0) now = Math.max(0, x.wip0[p.name] + (k > 0 ? (x.cum[names[k - 1]] || 0) : 0) - (x.cum[p.name] || 0));
+        var level = now == null ? '모름' : now < safety ? (now <= safety / 2 ? '부족(절반 이하)' : '부족') : now > safety * 2 ? '많음' : '적정';
+        out.push({ process: p.name, item: r.item, leadDays: p.leadDays, avgDaily: x.avgDaily, monthQty: x.monthQty, safety: safety, now: now, gap: now == null ? null : now - safety, level: level, prev: k > 0 ? names[k - 1] : '' });
       });
     });
     return out;
@@ -719,7 +1066,7 @@
       A.push({
         level: lv, kind: 'stock', item: r.item,
         title: r.item + (r.name ? ' ' + r.name : '') + ' — ' + (r.firstNeg ? '결품 예상 ' + fmtDate(r.firstNeg) : '안전재고 미달 ' + fmtDate(r.firstBelow)),
-        detail: '현재고 ' + fmtN(r.onHand) + ', 안전재고 ' + fmtN(r.safety) + ', ' + st.horizonDays + '일 안 최저 예상재고 ' + fmtN(r.minProj) + ' → 부족 ' + fmtN(r.shortQty) + '개' +
+        detail: '현재고 ' + fmtN(r.onHand) + ', 안전재고 ' + fmtN(r.safety) + (r.safetySrc === '산식' ? '(평균 일 출하 ' + fmtN(r.avgDaily, 2) + '대 × 완성 리드타임 ' + st.finishLeadDays + '일)' : '') + ', ' + st.horizonDays + '일 안 최저 예상재고 ' + fmtN(r.minProj) + ' → 부족 ' + fmtN(r.shortQty) + '개' +
           (r.runRate > 0 ? ' (최근 평균 완성 ' + fmtN(r.runRate, 1) + '개/근무일 반영)' : ' (예상 생산 반영 없음)'),
         date: when
       });
@@ -738,6 +1085,14 @@
       }
       if (l.noRate.length && l.level !== '투입 늘리기') A.push({ level: '주의', kind: 'data', process: l.process, title: l.process + ' 공정 — 표준(개/인시)이 없어 부하에서 빠진 품번', detail: l.noRate.join(', ') + ' — 설정에서 공정 표준을 적거나 작업자수·작업시간이 있는 실적을 넣어 주세요.' });
     });
+    (res.buffers || []).forEach(function (b) {
+      if (b.level !== '부족' && b.level !== '부족(절반 이하)') return;
+      A.push({
+        level: b.level === '부족' ? '주의' : '경고', kind: 'buffer', process: b.process, item: b.item,
+        title: b.process + ' 공정 재공 부족 — ' + b.item + ' ' + fmtN(b.now) + ' / 안전재고 ' + fmtN(b.safety),
+        detail: '안전재고 = 평균 일 출하 ' + fmtN(b.avgDaily, 2) + '대(월 ' + fmtN(b.monthQty) + ' ÷ 근무일 ' + res.demand.workdays + ') × 리드타임 ' + b.leadDays + '일. ' + fmtN(-b.gap) + '대 모자랍니다' + (b.prev ? ' — 앞 공정(' + b.prev + ') 투입을 먼저 늘려 채워 주세요.' : '.')
+      });
+    });
     res.perf.forEach(function (p) {
       if (p.recentEff != null && p.recentEff * 100 < st.effLowPct) {
         A.push({ level: '경고', kind: 'eff', process: p.process, title: p.process + ' 공정 — 최근 능률 ' + fmtPct(p.recentEff), detail: '최근 ' + p.recentDays + '근무일(' + p.recentFrom + '~) 시간당 ' + fmtN(p.recentRate, 2) + '개/인시, 기준 ' + fmtN(p.stdRate, 2) + '개/인시(' + p.stdSrc + '). 설비·자재·인원 변동을 확인해 주세요.' });
@@ -746,16 +1101,16 @@
     res.orders.forEach(function (o) {
       if (o.status === '지연 우려' || o.status === '납기 지남' || o.status === '지연 우려(완성 실적 없음)') {
         if (o.daysLeft > st.horizonDays) return;
-        A.push({ level: o.status === '납기 지남' ? '경고' : '주의', kind: 'order', item: o.item, title: o.item + ' 발주 ' + (o.poNo || '') + ' (' + (o.customer || '고객사 미기재') + ', 납기 ' + o.dueDate + ') — ' + o.status, detail: '진도율 ' + fmtPct(o.progress) + ', 남은 ' + fmtN(o.uncovered) + '개' + (o.eta ? ', 예상 충당일 ' + o.eta : ''), date: o.dueDate });
+        A.push({ level: o.status === '납기 지남' ? '경고' : '주의', kind: 'order', item: o.item, title: o.item + ' 발주' + (o.poNo ? ' ' + o.poNo : '') + ' (' + (o.customer || '고객사 미기재') + ', 납기 ' + o.dueDate + ') — ' + o.status, detail: '진도율 ' + fmtPct(o.progress) + ', 남은 ' + fmtN(o.uncovered) + '개' + (o.eta ? ', 예상 충당일 ' + o.eta : ''), date: o.dueDate });
       }
     });
     res.warnings.forEach(function (w) { A.push({ level: '주의', kind: 'data', title: '자료 점검', detail: w.text }); });
     var rank = { '긴급': 0, '경고': 1, '주의': 2, '정보': 3 };
-    var kr = { stock: 0, load: 1, eff: 2, order: 3, data: 4 };
+    var kr = { stock: 0, load: 1, buffer: 2, eff: 3, order: 4, data: 5 };
     A.sort(function (a, b) { return rank[a.level] - rank[b.level] || kr[a.kind] - kr[b.kind] || (a.date || '9999').localeCompare(b.date || '9999'); });
     return A;
   }
-  var ALERT_KIND = { stock: '재고 과부족', load: '근무 투입조정', eff: '공정 능률', order: '납기 진도', data: '자료 점검' };
+  var ALERT_KIND = { stock: '재고 과부족', load: '근무 투입조정', buffer: '공정 안전재고', eff: '공정 능률', order: '납기 진도', data: '자료 점검' };
 
   function kpis(res) {
     var open = res.orders.filter(function (o) { return o.remain > 0; });
@@ -771,6 +1126,7 @@
       late: res.orders.filter(function (o) { return o.status === '지연 우려' || o.status === '납기 지남' || o.status === '지연 우려(완성 실적 없음)'; }).length,
       overload: res.load.filter(function (l) { return l.level === '투입 늘리기'; }).map(function (l) { return l.process; }),
       lowEff: res.perf.filter(function (p) { return p.recentEff != null && p.recentEff * 100 < res.settings.effLowPct; }).map(function (p) { return p.process; }),
+      bufferShort: (res.buffers || []).filter(function (b) { return /^부족/.test(b.level); }).length,
       urgent: res.alerts.filter(function (a) { return a.level === '긴급'; }).length
     };
   }
@@ -809,6 +1165,12 @@
     res.load.forEach(function (l) {
       L.push('  ' + [l.process, l.headcount + '명×' + l.shiftHours + 'h', round(l.reqHours, 1), round(l.capHours, 1), fmtPct(l.ratio), l.level + (l.addPeople ? '(하루 ' + l.addPeople + '명 추가)' : ''), l.worst ? l.worst.date + ' ' + fmtPct(l.worst.ratio) : '-'].join(' | '));
     });
+    var bs = (res.buffers || []).filter(function (b) { return /^부족/.test(b.level); });
+    if ((res.buffers || []).length) {
+      L.push('- 공정 안전재고(재공) 부족 ' + bs.length + '건 — 안전재고 = 월 물량 ÷ 근무일 ' + res.demand.workdays + '일 × 공정 리드타임 (공정 | 품번 | 지금 재공 | 안전재고 | 리드타임 일)');
+      bs.forEach(function (b) { L.push('  ' + [b.process, P(b.item), b.now, b.safety, b.leadDays].join(' | ')); });
+      if (!bs.length) L.push('  (없음)');
+    }
     L.push('- 공정 능률 (공정 | 기준 개/인시 | 최근 ' + st.effDays + '근무일 개/인시 | 능률)');
     res.perf.forEach(function (p) { L.push('  ' + [p.process, round(p.stdRate, 2), round(p.recentRate, 2), fmtPct(p.recentEff)].join(' | ')); });
     var late = res.orders.filter(function (o) { return (o.status === '지연 우려' || o.status === '납기 지남' || o.status === '지연 우려(완성 실적 없음)') && o.daysLeft <= st.horizonDays; });
@@ -845,14 +1207,16 @@
   function exportSheets(res, db) {
     var s = {};
     s['알림'] = [['등급', '구분', '제목', '내용']].concat(res.alerts.map(function (a) { return [a.level, ALERT_KIND[a.kind] || a.kind, a.title, a.detail]; }));
-    s['재고과부족'] = [['품번', '품명', '상태', '기초재고', '완성실적', '납품', '현재고', '안전재고', '평균완성/근무일', '기간내 미출하', '최저 예상재고', '부족수량', '첫 부족일', '결품 예상일', '생산진도율', '확인 필요']]
-      .concat(res.items.map(function (r) { return [r.item, r.name, r.status, r.opening, r.prod, r.ship, r.onHand, r.safety, round(r.runRate, 1), r.remainH, round(r.minProj, 1), round(r.shortQty, 1), r.firstBelow || '', r.firstNeg || '', r.progress == null ? '' : round(r.progress * 100, 1), r.flags.join(', ')]; }));
+    s['재고과부족'] = [['품번', '품명', '상태', '기초재고', '완성실적', '납품', '현재고', '안전재고', '안전재고 출처', '월 물량', '평균 일 출하', '평균완성/근무일', '기간내 미출하', '최저 예상재고', '부족수량', '첫 부족일', '결품 예상일', '생산진도율', '확인 필요']]
+      .concat(res.items.map(function (r) { return [r.item, r.name, r.status, r.opening, r.prod, r.ship, r.onHand, r.safety, r.safetySrc, r.monthQty == null ? '' : r.monthQty, round(r.avgDaily, 2), round(r.runRate, 1), r.remainH, round(r.minProj, 1), round(r.shortQty, 1), r.firstBelow || '', r.firstNeg || '', r.progress == null ? '' : round(r.progress * 100, 1), r.flags.join(', ')]; }));
     s['일자별예상재고'] = [['품번', '일자', '요일', '예상 생산', '출하(납기)', '예상재고', '안전재고 대비']];
     res.items.forEach(function (r) { r.daily.forEach(function (d) { s['일자별예상재고'].push([r.item, d.date, WEEKDAY_KO[weekday(d.date)], round(d.prodIn, 1), d.out, round(d.stock, 1), round(d.gap, 1)]); }); });
     s['발주진도'] = [['고객사', '발주번호', '품번', '품명', '납기일', '발주수량', '출하완료', '미출하', '재고충당', '남은 생산', '진도율(%)', '예상 충당일', '상태']]
       .concat(res.orders.map(function (o) { return [o.customer, o.poNo, o.item, o.name, o.dueDate, o.qty, o.shipped, o.remain, o.covered, o.uncovered, round(o.progress * 100, 1), o.eta || '', o.status]; }));
     s['공정부하'] = [['공정', '인원', '근무시간/일', '가용 인시/일', '개/인시', '필요 수량', '필요 인시', '가용 인시', '부하율(%)', '판정', '추가 인원/일', '가장 빠듯한 날', '그날 부하율(%)']]
       .concat(res.load.map(function (l) { return [l.process, l.headcount, l.shiftHours, l.dailyHours, round(l.rate, 2), round(l.reqQty, 0), round(l.reqHours, 1), round(l.capHours, 1), l.ratio == null ? '' : round(l.ratio * 100, 1), l.level, l.addPeople || '', l.worst ? l.worst.date : '', l.worst && isFinite(l.worst.ratio) ? round(l.worst.ratio * 100, 1) : '']; }));
+    s['공정안전재고'] = [['공정', '품번', '월 물량', '평균 일 출하', '리드타임(일)', '안전재고', '지금 재공', '차이', '판정']]
+      .concat((res.buffers || []).map(function (b) { return [b.process, b.item, b.monthQty == null ? '' : b.monthQty, round(b.avgDaily, 2), b.leadDays, b.safety, b.now == null ? '' : b.now, b.gap == null ? '' : b.gap, b.level]; }));
     s['공정실적'] = [['공정', '일자', '요일', '수량', '투입 인시', '개/인시', '기준 개/인시', '능률(%)', '일 목표 달성(%)']];
     res.perf.forEach(function (p) { p.days.forEach(function (b) { s['공정실적'].push([p.process, b.date, WEEKDAY_KO[weekday(b.date)], b.qty, round(b.mh, 1), round(b.rate, 2), round(p.stdRate, 2), b.eff == null ? '' : round(b.eff * 100, 1), b.targetAch == null ? '' : round(b.targetAch * 100, 1)]); }); });
     s['생산실적(표준형식)'] = resultSheet(db.results || []);
@@ -878,13 +1242,16 @@
 
   // ── 10. 저장 형식 ────────────────────────────────────
   function emptyDb() {
-    return { schemaVersion: SCHEMA_VERSION, results: [], orders: [], deliveries: [], stock: { date: '', file: '', rows: [] }, settings: defaultSettings(), mappings: {}, files: [], aliases: { items: {}, customers: {} }, maskItems: true, maskCustomers: true, aiNote: '', sample: false };
+    return { schemaVersion: SCHEMA_VERSION, results: [], orders: [], deliveries: [], checks: [], stock: { date: '', file: '', rows: [] }, settings: defaultSettings(), mappings: {}, files: [], aliases: { items: {}, customers: {} }, maskItems: true, maskCustomers: true, aiNote: '', sample: false };
   }
   function restoreDb(o) {
     var db = emptyDb();
     if (!o || typeof o !== 'object') return db;
-    ['results', 'orders', 'deliveries', 'files'].forEach(function (k) { if (Array.isArray(o[k])) db[k] = o[k]; });
-    if (o.stock && Array.isArray(o.stock.rows)) db.stock = { date: parseDate(o.stock.date) || '', file: str(o.stock.file), rows: o.stock.rows };
+    ['results', 'orders', 'deliveries', 'files', 'checks'].forEach(function (k) { if (Array.isArray(o[k])) db[k] = o[k]; });
+    if (o.stock && Array.isArray(o.stock.rows)) {
+      db.stock = { date: parseDate(o.stock.date) || '', file: str(o.stock.file), rows: o.stock.rows };
+      if (o.stock.source === 'check') { db.stock.source = 'check'; db.stock.flow = Array.isArray(o.stock.flow) ? o.stock.flow : []; db.stock.minutes = o.stock.minutes == null ? null : o.stock.minutes; db.stock.unknownWip = Array.isArray(o.stock.unknownWip) ? o.stock.unknownWip : []; }
+    }
     db.settings = mergeSettings(o.settings);
     if (o.mappings && typeof o.mappings === 'object') db.mappings = o.mappings;
     if (o.aliases && typeof o.aliases === 'object') db.aliases = { items: o.aliases.items || {}, customers: o.aliases.customers || {} };
@@ -899,7 +1266,10 @@
     parseDate: parseDate, parseNum: parseNum, addDays: addDays, weekday: weekday, daysBetween: daysBetween, mondayOf: mondayOf, fmtDate: fmtDate, shortDate: shortDate, todayIso: todayIso,
     round: round, fmtN: fmtN, fmtPct: fmtPct, normItem: normItem,
     normHeader: normHeader, guessMapping: guessMapping, scoreDataset: scoreDataset, findHeaderRow: findHeaderRow, detectDataset: detectDataset, headerSignature: headerSignature,
-    customerFromFileName: customerFromFileName, guessDateFromText: guessDateFromText, mapRows: mapRows, errorLabel: errorLabel,
+    customerFromFileName: customerFromFileName,
+    findCheckHeader: findCheckHeader, isCheckSheet: isCheckSheet, parseCheckSheet: parseCheckSheet, parseCheckBook: parseCheckBook, checkWhen: checkWhen, checkNum: checkNum, checkDone: checkDone,
+    resultsFromChecks: resultsFromChecks, stockFromCheck: stockFromCheck, mergeChecks: mergeChecks, checkSheetAoa: checkSheetAoa, buildCheck: buildCheck,
+    applyLinks: applyLinks, monthlyDemand: monthlyDemand, safetyQty: safetyQty, guessDateFromText: guessDateFromText, mapRows: mapRows, errorLabel: errorLabel,
     defaultSettings: defaultSettings, mergeSettings: mergeSettings, dailyHours: dailyHours, isWorkday: isWorkday, workdaysBetween: workdaysBetween, lastWorkdays: lastWorkdays,
     validateResult: validateResult, resultKey: resultKey, newId: newId,
     mergeResults: mergeResults, mergeOrders: mergeOrders, mergeDeliveries: mergeDeliveries, buildStock: buildStock,
