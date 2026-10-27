@@ -11,6 +11,9 @@
   else root.PPLogic = api;
 })(typeof self !== 'undefined' ? self : this, function () {
   'use strict';
+  /* 판(版) — index.html 의 ?v= · app.js 의 APP_VERSION 과 같아야 합니다(scripts/bump-version.mjs 로 함께 올림).
+     브라우저가 옛 logic.js 와 새 app.js 를 섞어 쓰면 app.js 가 이 값을 보고 계산을 멈춥니다. */
+  var VERSION = '2026-10-27.1';
 
   var SCHEMA_VERSION = 1;
 
@@ -1261,6 +1264,7 @@
   }
 
   return {
+    VERSION: VERSION,
     SCHEMA_VERSION: SCHEMA_VERSION, WEEKDAY_KO: WEEKDAY_KO, DATASETS: DATASETS, DATASET_KEYS: DATASET_KEYS, ALERT_KIND: ALERT_KIND, RESULT_HEAD: RESULT_HEAD,
     ITEM_ALIAS: ITEM_ALIAS, CUST_ALIAS: CUST_ALIAS,
     parseDate: parseDate, parseNum: parseNum, addDays: addDays, weekday: weekday, daysBetween: daysBetween, mondayOf: mondayOf, fmtDate: fmtDate, shortDate: shortDate, todayIso: todayIso,

@@ -3,6 +3,17 @@
 (function () {
   'use strict';
   var L = window.PPLogic, S = window.PPStore, C = window.PPCharts, AIP = window.AIPanel;
+  /* 판 맞추기 — 브라우저가 옛 logic.js 와 새 app.js 를 섞어 쓰면(Pages 캐시) 버튼과 결과가 어긋날 수 있어, 섞였으면 계산하지 않고 새로고침을 안내합니다.
+     판은 scripts/bump-version.mjs 로 index.html(?v=) · logic.js 와 함께 올립니다. */
+  var APP_VERSION = '2026-10-27.1';
+  if (!L || L.VERSION !== APP_VERSION) {
+    var m0 = document.getElementById('main') || document.body;
+    m0.innerHTML = '<section class="card" id="versionMismatch"><h1>새 판이 나왔습니다 — 새로고침(Ctrl+F5)해 주세요</h1><p class="alert warn">이 브라우저가 옛 파일과 새 파일을 섞어 불러왔습니다(js/logic.js ' +
+      (L && L.VERSION ? L.VERSION : '옛 판') + ' · 화면 ' + APP_VERSION + '). 이대로 계산하면 버튼과 결과가 어긋날 수 있어 멈췄습니다.</p>' +
+      '<p>Windows 는 <b>Ctrl+F5</b>, Mac 은 <b>Cmd+Shift+R</b> 을 한 번 눌러 주세요. 쌓아 둔 자료는 지워지지 않습니다.</p></section>';
+    return;
+  }
+  (function () { var ft = document.querySelector('.site-footer .inner') || document.querySelector('.site-footer'); if (!ft) return; var s = document.createElement('span'); s.className = 'ver'; s.textContent = ' · 판 ' + APP_VERSION; ft.appendChild(s); })();
   var db = S.loadDb();
   var pref = S.loadUi();
   var ui = { pending: [], errors: [], progress: '', item: '', process: '', ordFilter: 'open', ordCust: '', entryDate: '', entryErr: {}, answer: '', entryMode: 'result', checkVals: null, checkErr: {} };
