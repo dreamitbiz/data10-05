@@ -76,7 +76,7 @@
           var v = s.values[i];
           if (v == null || !isFinite(v)) return;
           var top = y(Math.max(v, 0)), bot = y(Math.min(v, 0));
-          var b = el('rect', { x: x0 + j * (bw + gap), y: top, width: bw, height: Math.max(0, bot - top), rx: 3, class: 'bar', style: 'fill:' + s.color });
+          var b = el('rect', { x: x0 + j * (bw + gap), y: top, width: bw, height: Math.max(0, bot - top), rx: 3, class: 'bar', style: 'fill:' + ((s.colors && s.colors[i]) || s.color) });
           b.appendChild(el('title', null, lb + ' · ' + s.name + ' ' + fmt(v, unit)));
           svg.appendChild(b);
         });

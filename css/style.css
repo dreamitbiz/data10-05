@@ -341,3 +341,12 @@ table.list td a { white-space: nowrap; }
 .check-grid { display: grid; grid-template-columns: repeat(auto-fill, minmax(84px, 1fr)); gap: 8px; }
 .check-grid .field input { text-align: right; font-variant-numeric: tabular-nums; }
 .check-grid .field > b { min-height: 40px; display: flex; align-items: center; justify-content: flex-end; padding: 0 6px; font-variant-numeric: tabular-nums; }
+
+/* 3차: 실적 타이머 (start · stop · restart · end) */
+.timer-card { border: 1px solid var(--line); border-left-width: 5px; border-radius: var(--radius); padding: 10px 14px; min-width: 0; }
+.timer-card.run { border-left-color: var(--ok); }
+.timer-card.paused { border-left-color: #c98500; }
+.timer-clock { font-size: 2rem; font-weight: 800; font-variant-numeric: tabular-nums; letter-spacing: .02em; margin: 4px 0; }
+.timer-card .btn-row input { min-height: 40px; border: 1px solid var(--line); border-radius: 8px; padding: 4px 8px; }
+.filters.card { padding: 14px 16px; }
+details.block .field { max-width: 360px; margin: 8px 0; }
